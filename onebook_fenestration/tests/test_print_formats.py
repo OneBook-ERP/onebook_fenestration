@@ -163,6 +163,119 @@ class TestPrintFormats(IntegrationTestCase):
 		)
 		html = self.printed("Quotation", self.quotation.name, QUOTATION_FORMAT)
 		self.assertIn("Grand Total", html)
+		self.assertIn("Additional & Material Supply Items", html)
+
+	def test_quotation_default_print_format_override_and_specs(self):
+		from onebook_fenestration.patches.v0_1 import set_quotation_default_print_format
+
+		frappe.make_property_setter(
+			{
+				"doctype_or_field": "DocType",
+				"doctype": "Quotation",
+				"property": "default_print_format",
+				"value": "Quotation Classic",
+			},
+			validate_fields_for_doctype=False,
+		)
+		set_quotation_default_print_format.execute()
+		self.assertEqual(frappe.get_meta("Quotation").default_print_format, QUOTATION_FORMAT)
+		html = self.printed("Quotation", self.quotation.name, QUOTATION_FORMAT)
+		for section in ("Computed Values", "Profile", "Accessories", "Quote Total"):
+			self.assertIn(section, html)
+
+	def test_plain_erpnext_quotation_renders_without_fen_project(self):
+		item_code = next(iter(frappe.get_all("Item", {"is_sales_item": 1, "disabled": 0}, pluck="name", limit=1)))
+		q = frappe.get_doc(
+			{
+				"doctype": "Quotation",
+				"quotation_to": "Customer",
+				"party_name": test_quotation.IN_STATE_CUSTOMER,
+				"company": test_quotation.COMPANY,
+				"items": [{"item_code": item_code, "qty": 2, "rate": 500}],
+			}
+		).insert(ignore_permissions=True)
+		html = self.printed("Quotation", q.name, QUOTATION_FORMAT)
+		self.assertIn("Schedule of Items", html)
+		self.assertIn("No. of Line Items", html)
+		self.assertIn("Grand Total", html)
+		self.assertNotIn("Drawing not available", html)
+		self.assertTrue(get_pdf(html).startswith(b"%PDF"))
+
+	def test_deal_backed_quotation_specs_mesh_floor_remarks_escaping_and_letterhead(self):
+		if not frappe.db.exists("DocType", "CRM Deal"):
+			self.skipTest("Frappe CRM is not installed on this site")
+		lead = frappe.get_doc(
+			{"doctype": "CRM Lead", "first_name": "Priya", "lead_name": "Priya <Lead>", "status": "New"}
+		).insert(ignore_permissions=True, ignore_mandatory=True)
+		deal = frappe.get_doc(
+			{"doctype": "CRM Deal", "lead": lead.name, "lead_name": "Priya <Lead>", "deal_owner": "Administrator"}
+		).insert(ignore_permissions=True, ignore_mandatory=True)
+		proj = frappe.get_doc(
+			{
+				"doctype": "Fenestration Project",
+				"project_title": "Project & Co",
+				"company": test_quotation.COMPANY,
+				"crm_deal": deal.name,
+				"site_address": '12 Main Rd<br><img src=x onerror=alert(1)>',
+			}
+		).insert()
+		proj.db_set("project_title", "Project & Co <Test>")
+		spec = {
+			**load("w01.json"),
+			"note": "Check sill & <gap>",
+			"root": {**load("w01.json")["root"], "mesh": False},
+		}
+		design = frappe.get_doc(
+			{
+				"doctype": "Window Design",
+				"project": proj.name,
+				"design_ref": "W01",
+				"floor": "  Floor 1",
+				"location": "Hall",
+				"qty": 1,
+				"series_version": self.version,
+				"design_json": json.dumps(spec),
+			}
+		).insert()
+		design.db_set({"pricing_warning_count": 0, "design_svg": "   "})
+		q_name = make_quotation(proj.name)
+		html = frappe.get_print("Quotation", q_name, print_format=QUOTATION_FORMAT, no_letterhead=1)
+		self.assertIn("Priya &lt;Lead&gt;", html)
+		self.assertIn("Project &amp; Co &lt;Test&gt;", html)
+		self.assertIn("Floor 1 - Hall", html)
+		self.assertNotIn("Floor Floor", html)
+		self.assertIn("Mesh Type</b> : No", html.replace("\n", "").replace("\t", ""))
+		self.assertIn("Check sill &amp; &lt;gap&gt;", html)
+		self.assertIn("Drawing not available", html)
+		self.assertNotIn("<img src=", html.replace('src="data:image', ""))
+		self.assertIn("&lt;img src=", html)
+		self.assertNotIn("Quotation Proposal", html)
+		self.assertTrue(get_pdf(html).startswith(b"%PDF"))
+
+	def test_fabrication_partner_quotation_and_company_amp_not_double_escaped(self):
+		co_name = "Test & Sons Windows"
+		if not frappe.db.exists("Company", co_name):
+			frappe.get_doc(
+				{"doctype": "Company", "company_name": co_name, "abbr": "TSW", "default_currency": "INR", "country": "India"}
+			).insert(ignore_permissions=True)
+		item_code = next(iter(frappe.get_all("Item", {"is_sales_item": 1, "disabled": 0}, pluck="name", limit=1)))
+		q = frappe.get_doc(
+			{
+				"doctype": "Quotation",
+				"quotation_to": "Customer",
+				"party_name": test_quotation.IN_STATE_CUSTOMER,
+				"company": co_name,
+				"fen_project": self.project.name,
+				"discount_amount": 50,
+				"items": [{"item_code": item_code, "qty": 4, "rate": 250}],
+			}
+		).insert(ignore_permissions=True)
+		html = frappe.get_print("Quotation", q.name, print_format=QUOTATION_FORMAT)
+		self.assertIn("Test &amp; Sons Windows", html)
+		self.assertNotIn("Test &amp;amp; Sons Windows", html)
+		self.assertIn("Schedule of Items", html)
+		self.assertIn("Additional Discount", html)
+		self.assertTrue(get_pdf(html).startswith(b"%PDF"))
 
 
 ASSEMBLY_FORMATS = ("Fenestration Assembly Summary", "Fenestration Assembly Detail")
@@ -270,7 +383,7 @@ class TestAssemblyPrints(IntegrationTestCase):
 			win_ctx["groups"][0]["patterns"][0]["diagram_uri"].startswith("data:image/svg+xml;base64,")
 		)
 		win_html = frappe.get_print("Window Design", w01.name, print_format="Window Cutting Sheet")
-		self.assertIn("Cutting Sheet", win_html)
+		self.assertIn("Cut Optimization", win_html)
 		self.assertIn("W01", win_html)
 		self.assertTrue(get_pdf(win_html).startswith(b"%PDF"))
 

@@ -12,3 +12,5 @@ onebook_fenestration.patches.v0_1.procurement_setup
 onebook_fenestration.patches.v0_1.normalize_mitre_angles
 onebook_fenestration.patches.v0_1.arrange_warehouses_and_item_prices
 onebook_fenestration.patches.v0_1.sync_crm_customizations
+onebook_fenestration.patches.v0_1.seed_gasket_items_and_prices
+onebook_fenestration.patches.v0_1.set_quotation_default_print_format

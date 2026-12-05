@@ -1,15 +1,13 @@
 """CRM Form & List Script payloads owned by onebook_fenestration.
 
-Uses Frappe CRM's native `formDialog` (real frappe-ui Dialog, FieldLayout,
-FormControl, Select, DatePicker, FormattedInput, and Button components) and
-Frappe UI semantic CSS tokens so Dark Mode and Light Mode stay 100% native
-without modifying apps/crm.
+Uses Frappe CRM's native `actions`, `tabs`, and Frappe UI semantic CSS tokens
+so Dark Mode and Light Mode stay 100% native without modifying apps/crm.
 """
 
 ENHANCER_BOOTSTRAP_JS = r"""
 		const ensureFenUiEnhancer = () => {
 			const STYLE_ID = 'fen-crm-ui-style'
-			const VERSION = 5
+			const VERSION = 8
 			const css = `
 [data-fen-priority] {
 	display: inline-flex !important;
@@ -53,26 +51,115 @@ ENHANCER_BOOTSTRAP_JS = r"""
 [data-fen-priority='Low']::before {
 	background: var(--surface-green-7, #10b981);
 }
-button[data-fen-cta='create-quotation'] {
-	background: var(--surface-green-7, #16a34a) !important;
-	color: #ffffff !important;
+button[data-fen-cta='create-project'] {
+	background: var(--surface-gray-10, var(--surface-gray-7, #171717)) !important;
+	color: var(--ink-base, var(--ink-white, #ffffff)) !important;
 	border: none !important;
 	font-weight: 500 !important;
+	transition: opacity 140ms ease;
+}
+button[data-fen-cta='create-project']:hover {
+	opacity: 0.9;
+}
+button[data-fen-cta='create-project'] svg {
+	color: currentColor !important;
+}
+.fen-deal-projects-bar {
+	margin-bottom: 14px;
+	border: 1px solid var(--outline-gray-1, #ededed);
+	border-radius: 8px;
+	background: var(--surface-base, var(--surface-white, #ffffff));
+	overflow: hidden;
+}
+.fen-deal-projects-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	padding: 6px 12px;
+	background: var(--surface-gray-1, #f8f8f8);
+	border-bottom: 1px solid var(--outline-gray-1, #ededed);
+	font-size: 11px;
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+	color: var(--ink-gray-5, #7c7c7c);
+}
+.fen-project-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 9px 12px;
+	text-decoration: none;
+	color: inherit;
 	transition: background-color 140ms ease;
 }
-button[data-fen-cta='create-quotation']:hover {
-	background: var(--surface-green-8, #15803d) !important;
+.fen-project-row + .fen-project-row {
+	border-top: 1px solid var(--outline-gray-1, #ededed);
 }
-button[data-fen-cta='create-quotation'] svg {
-	color: #ffffff !important;
+.fen-project-row:hover {
+	background: var(--surface-gray-1, #f8f8f8);
+}
+.fen-project-main {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-width: 0;
+	flex: 1;
+}
+.fen-project-title {
+	font-size: 13px;
+	font-weight: 500;
+	color: var(--ink-gray-9, #171717);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.fen-project-code {
+	font-size: 12px;
+	color: var(--ink-gray-5, #7c7c7c);
+	white-space: nowrap;
+	flex-shrink: 0;
+}
+.fen-project-meta {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	flex-shrink: 0;
+}
+.fen-project-pill {
+	display: inline-flex;
+	align-items: center;
+	padding: 2px 8px;
+	border-radius: 9999px;
+	font-size: 12px;
+	font-weight: 500;
+	line-height: 16px;
+	white-space: nowrap;
+}
+.fen-project-arrow {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 26px;
+	height: 26px;
+	border-radius: 6px;
+	background: var(--surface-gray-2, #f3f3f3);
+	color: var(--ink-gray-7, #383838);
+	flex-shrink: 0;
+	transition: background-color 140ms ease, color 140ms ease;
+}
+.fen-project-row:hover .fen-project-arrow {
+	background: var(--surface-gray-3, #e8e8e8);
+	color: var(--ink-gray-9, #171717);
 }
 .fen-view-btn {
 	height: 28px;
 	padding: 0 10px;
 	border-radius: 6px;
 	border: none;
-	background: var(--surface-gray-2, #2e2e2e);
-	color: var(--ink-gray-8, #e5e5e5);
+	background: var(--surface-gray-2, #f3f3f3);
+	color: var(--ink-gray-8, #383838);
 	font-size: 13px;
 	font-weight: 500;
 	text-decoration: none;
@@ -83,7 +170,21 @@ button[data-fen-cta='create-quotation'] svg {
 	transition: background-color 140ms ease;
 }
 .fen-view-btn:hover {
-	background: var(--surface-gray-3, #383838);
+	background: var(--surface-gray-3, #e8e8e8);
+}
+.fen-quote-card {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 14px;
+	padding: 12px 14px;
+	border-radius: 8px;
+	text-decoration: none;
+	color: inherit;
+	transition: background-color 140ms ease;
+}
+.fen-quote-card:hover {
+	background: var(--surface-gray-1, #f8f8f8);
 }
 `
 			let styleEl = document.getElementById(STYLE_ID)
@@ -149,17 +250,28 @@ button[data-fen-cta='create-quotation'] svg {
 					else if (el.dataset.fenPriority) delete el.dataset.fenPriority
 				})
 
-				// 3. Tag navbar "Create Quotation" action button as solid green Frappe UI CTA
-				document.querySelectorAll('header button').forEach((btn) => {
+				// 3. Tag "Create New Project" CTA button and suppress any legacy "Create Quotation" button (desktop + mobile)
+				document.querySelectorAll('header button, .sm\\:hidden button').forEach((btn) => {
 					const txt = (btn.textContent || '').trim()
-					if (txt === 'Create Quotation' || txt === __('Create Quotation')) {
-						if (btn.dataset.fenCta !== 'create-quotation') {
-							btn.dataset.fenCta = 'create-quotation'
+					if (txt === 'Create New Project' || txt === __('Create New Project')) {
+						if (btn.dataset.fenCta !== 'create-project') {
+							btn.dataset.fenCta = 'create-project'
 						}
-					} else if (btn.dataset.fenCta === 'create-quotation') {
+					} else if (btn.dataset.fenCta === 'create-project') {
 						delete btn.dataset.fenCta
 					}
+					if (txt === 'Create Quotation' || txt === __('Create Quotation')) {
+						btn.style.display = 'none'
+					}
 				})
+
+				// 4. Mount or refresh the linked Fenestration Projects mini bar inside Deal Data tab
+				const pathname = window.location.pathname || ''
+				if (!pathname.includes('/deals/')) {
+					document.querySelectorAll('[data-fen-deal-projects]').forEach((el) => el.remove())
+				} else if (window.__fenRenderDealProjectsBar) {
+					window.__fenRenderDealProjectsBar()
+				}
 			}
 
 			window.__fenCrmEnhancerScan = scan
@@ -202,7 +314,8 @@ DEAL_QUOTATION_FORM_SCRIPT = (
 
 		const dealId = this.doc.name
 		const self = this
-		const PARTNER_VALUES = ['Dealer', 'Fabrication Partner', 'Own Client']
+		window.__fenCurrentDealId = dealId
+		window.__fenDealProjectsCache = window.__fenDealProjectsCache || {}
 
 		const formatMoney = (amount, currency) => {
 			const num = Number(amount) || 0
@@ -228,333 +341,241 @@ DEAL_QUOTATION_FORM_SCRIPT = (
 			Expired: { bg: 'var(--surface-amber-2)', fg: 'var(--ink-amber-7)' },
 		}
 
+		const PROJECT_STAGE_BADGE = {
+			Draft: { bg: 'var(--surface-gray-2)', fg: 'var(--ink-gray-7)' },
+			Designing: { bg: 'var(--surface-blue-2)', fg: 'var(--ink-blue-7)' },
+			Quotation: { bg: 'var(--surface-amber-2)', fg: 'var(--ink-amber-7)' },
+			Order: { bg: 'var(--surface-violet-2)', fg: 'var(--ink-violet-7)' },
+			Production: { bg: 'var(--surface-green-2)', fg: 'var(--ink-green-7)' },
+		}
+
 		const PARTNER_BADGE = {
 			Dealer: { bg: 'var(--surface-green-2)', fg: 'var(--ink-green-7)' },
 			'Fabrication Partner': { bg: 'var(--surface-blue-2)', fg: 'var(--ink-blue-7)' },
 			'Own Client': { bg: 'var(--surface-violet-2)', fg: 'var(--ink-violet-7)' },
 		}
 
-		const getWonStatuses = async () => {
-			if (Array.isArray(window.__fenWonDealStatuses)) return window.__fenWonDealStatuses
-			try {
-				const rows = await call('frappe.client.get_list', {
-					doctype: 'CRM Deal Status',
-					filters: { type: 'Won' },
-					fields: ['name'],
-					limit_page_length: 50,
-				})
-				const names = Array.isArray(rows) ? rows.map((r) => r.name).filter(Boolean) : ['Won']
-				window.__fenWonDealStatuses = names.length ? names : ['Won']
-			} catch {
-				window.__fenWonDealStatuses = ['Won']
-			}
-			return window.__fenWonDealStatuses
+		const makeSvgIcon = (paths, size = 14) => {
+			const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+			svg.setAttribute('width', String(size))
+			svg.setAttribute('height', String(size))
+			svg.setAttribute('viewBox', '0 0 24 24')
+			svg.setAttribute('fill', 'none')
+			svg.setAttribute('stroke', 'currentColor')
+			svg.setAttribute('stroke-width', '1.8')
+			svg.setAttribute('stroke-linecap', 'round')
+			svg.setAttribute('stroke-linejoin', 'round')
+			svg.style.flexShrink = '0'
+			paths.forEach((d) => {
+				const p = document.createElementNS('http://www.w3.org/2000/svg', 'path')
+				p.setAttribute('d', d)
+				svg.appendChild(p)
+			})
+			return svg
 		}
 
-		const getCanCreateQuotation = async () => {
-			if (typeof window.__fenCanCreateQuotation === 'boolean') return window.__fenCanCreateQuotation
-			try {
-				const allowed = await call('crm.fcrm.doctype.erpnext_crm_settings.erpnext_crm_settings.can_create_quotations')
-				window.__fenCanCreateQuotation = Boolean(allowed)
-			} catch {
-				window.__fenCanCreateQuotation = false
-			}
-			return window.__fenCanCreateQuotation
+		const makeArrowVNode = (size = 13) =>
+			h(
+				'svg',
+				{
+					width: size,
+					height: size,
+					viewBox: '0 0 24 24',
+					fill: 'none',
+					stroke: 'currentColor',
+					'stroke-width': '1.8',
+					'stroke-linecap': 'round',
+					'stroke-linejoin': 'round',
+					style: 'flex-shrink:0;',
+					'aria-hidden': 'true',
+				},
+				[h('path', { d: 'M5 12h14' }), h('path', { d: 'm12 5 7 7-7 7' })],
+			)
+
+		const buildProjectsBarEl = (projects, renderKey) => {
+			const wrap = document.createElement('div')
+			wrap.className = 'fen-deal-projects-bar'
+			wrap.dataset.fenDealProjects = dealId
+			wrap.dataset.fenRenderKey = renderKey
+
+			const hdr = document.createElement('div')
+			hdr.className = 'fen-deal-projects-header'
+			const hdrLeft = document.createElement('span')
+			hdrLeft.textContent = projects.length === 1
+				? __('Linked Fenestration Project')
+				: __('Linked Fenestration Projects ({0})', [projects.length])
+			hdr.appendChild(hdrLeft)
+			wrap.appendChild(hdr)
+
+			projects.forEach((proj) => {
+				const link = document.createElement('a')
+				link.className = 'fen-project-row'
+				link.href = proj.url || ('/fenestration/projects/' + encodeURIComponent(proj.name))
+
+				const main = document.createElement('div')
+				main.className = 'fen-project-main'
+				const folderIcon = makeSvgIcon(['M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z'], 15)
+				folderIcon.style.color = 'var(--ink-gray-5, #7c7c7c)'
+				main.appendChild(folderIcon)
+
+				const titleEl = document.createElement('span')
+				titleEl.className = 'fen-project-title'
+				titleEl.textContent = proj.project_title || proj.name
+				main.appendChild(titleEl)
+
+				if (proj.project_title && proj.project_title !== proj.name) {
+					const codeEl = document.createElement('span')
+					codeEl.className = 'fen-project-code'
+					codeEl.textContent = proj.name
+					main.appendChild(codeEl)
+				}
+				link.appendChild(main)
+
+				const meta = document.createElement('div')
+				meta.className = 'fen-project-meta'
+
+				const count = Number(proj.design_count) || 0
+				const designPill = document.createElement('span')
+				designPill.className = 'fen-project-pill'
+				designPill.style.background = 'var(--surface-gray-2, #f3f3f3)'
+				designPill.style.color = 'var(--ink-gray-6, #525252)'
+				designPill.textContent = count === 1 ? __('1 design') : __('{0} designs', [count])
+				meta.appendChild(designPill)
+
+				const stage = proj.stage || 'Draft'
+				const st = PROJECT_STAGE_BADGE[stage] || PROJECT_STAGE_BADGE.Draft
+				const stagePill = document.createElement('span')
+				stagePill.className = 'fen-project-pill'
+				stagePill.style.background = st.bg
+				stagePill.style.color = st.fg
+				stagePill.textContent = __(stage)
+				meta.appendChild(stagePill)
+
+				const arrow = document.createElement('span')
+				arrow.className = 'fen-project-arrow'
+				arrow.setAttribute('aria-label', __('Open Project'))
+				arrow.appendChild(makeSvgIcon(['M5 12h14', 'm12 5 7 7-7 7'], 14))
+				meta.appendChild(arrow)
+
+				link.appendChild(meta)
+				wrap.appendChild(link)
+			})
+
+			return wrap
 		}
 
-		const openQuotationDialog = async () => {
-			let preview
+		const isDataTabHeading = (headingEl) => {
+			if (!headingEl) return false
+			const dataLabel = __('Data')
+			const ownText = Array.from(headingEl.childNodes)
+				.filter((n) => n.nodeType === 3)
+				.map((n) => n.textContent || '')
+				.join('')
+				.trim()
+			if (ownText === dataLabel) return true
+			const firstChildText = (headingEl.firstElementChild?.textContent || '').trim()
+			return !ownText && firstChildText === dataLabel
+		}
+
+		const renderDealProjectsBar = () => {
+			if (window.__fenCurrentDealId !== dealId) return
+			const pathname = window.location.pathname || ''
+			const segments = pathname.split('/').filter(Boolean)
+			const dealIdx = segments.indexOf('deals')
+			const urlDeal = dealIdx >= 0 ? segments[dealIdx + 1] : ''
+			let decodedDeal = ''
 			try {
-				preview = await call('onebook_fenestration.crm.quotation.get_deal_quotation_preview', {
+				decodedDeal = decodeURIComponent(urlDeal || '')
+			} catch {
+				decodedDeal = urlDeal || ''
+			}
+			if (dealIdx < 0 || (urlDeal !== dealId && decodedDeal !== dealId)) {
+				document.querySelectorAll('[data-fen-deal-projects]').forEach((el) => el.remove())
+				return
+			}
+			const projects = window.__fenDealProjectsCache[dealId]
+			// Find active DataFields container outside any modal dialog
+			const tabPanels = document.querySelectorAll('[role="tabpanel"]:not([hidden])')
+			let targetParent = null
+			for (const panel of tabPanels) {
+				if (panel.closest('[role="dialog"]')) continue
+				const headerTitle = panel.querySelector('.text-2xl-semibold')
+				if (!isDataTabHeading(headerTitle)) continue
+				const pb = panel.querySelector('.pb-8')
+				if (pb) {
+					targetParent = pb
+					break
+				}
+			}
+			if (!targetParent) return
+
+			const existing = targetParent.querySelector('[data-fen-deal-projects]')
+			if (!Array.isArray(projects) || !projects.length) {
+				if (existing) existing.remove()
+				return
+			}
+
+			const renderKey = dealId + ':' + JSON.stringify(projects.map((p) => [p.name, p.project_title, p.design_count, p.stage]))
+			if (existing && existing.dataset.fenRenderKey === renderKey) return
+
+			const nextBar = buildProjectsBarEl(projects, renderKey)
+			if (existing) {
+				existing.replaceWith(nextBar)
+			} else {
+				targetParent.insertBefore(nextBar, targetParent.firstChild)
+			}
+		}
+
+		window.__fenRenderDealProjectsBar = renderDealProjectsBar
+		this._dealId = dealId
+		this._renderDealProjectsBar = renderDealProjectsBar
+
+		let projectsSeq = 0
+		const loadDealProjects = async () => {
+			const seq = ++projectsSeq
+			try {
+				const rows = await call('onebook_fenestration.crm.quotation.get_deal_projects', {
 					crm_deal: dealId,
 				})
-			} catch (err) {
-				toast.error(err?.messages?.[0] || err?.message || __('Could not load deal quotation preview'))
-				return
+				if (seq !== projectsSeq) return
+				window.__fenDealProjectsCache[dealId] = Array.isArray(rows) ? rows : []
+			} catch {
+				if (seq !== projectsSeq) return
+				if (!Array.isArray(window.__fenDealProjectsCache[dealId])) {
+					window.__fenDealProjectsCache[dealId] = []
+				}
 			}
-			if (!preview) return
-			if (!preview.is_confirmed) {
-				toast.error(__('Only Won deals can create a Quotation.'))
-				return
-			}
-
-			const dealer = preview.dealer || {}
-			const currency = preview.currency || 'INR'
-			const initialItems =
-				Array.isArray(preview.items) && preview.items.length
-					? preview.items
-					: [
-							{
-								item_code: '',
-								item_name: 'Fenestration Package — ' + (preview.deal_name || dealId),
-								description: '',
-								qty: 1,
-								rate: 0,
-							},
-						]
-			const contactSummary =
-				[dealer.contact_display, dealer.contact_mobile, dealer.contact_email].filter(Boolean).join(' · ') || '—'
-			const defaultPartnerType = PARTNER_VALUES.includes(dealer.partner_type) ? dealer.partner_type : 'Dealer'
-
-			const enhanceGridRow = (row) => {
-				if (!row || row.__fenEnhanced) return row
-				row.__fenEnhanced = true
-				let _itemCode = row.item_code || ''
-				Object.defineProperty(row, 'item_code', {
-					enumerable: true,
-					configurable: true,
-					get() {
-						return _itemCode
-					},
-					set(val) {
-						const next = val || ''
-						const changed = next !== _itemCode
-						_itemCode = next
-						if (changed && next) {
-							call('onebook_fenestration.crm.quotation.get_item_quotation_defaults', {
-								item_code: next,
-								currency,
-							})
-								.then((info) => {
-									if (!info || _itemCode !== next) return
-									row.item_name = info.item_name || next
-									row.description = info.description || info.item_name || next
-									if (info.uom) row.uom = info.uom
-									if (!Number(row.qty)) row.qty = 1
-									if (info.rate !== undefined && info.rate !== null) {
-										row.rate = Number(info.rate) || 0
-									}
-								})
-								.catch(() => {})
-						}
-					},
-				})
-				Object.defineProperty(row, 'amount', {
-					enumerable: true,
-					configurable: true,
-					get() {
-						return Math.round((Number(this.qty) || 0) * (Number(this.rate) || 0) * 100) / 100
-					},
-					set() {},
-				})
-				return row
-			}
-
-			const draftItems = initialItems.map((row, idx) =>
-				enhanceGridRow({
-					name: 'fen-row-' + (idx + 1),
-					idx: idx + 1,
-					doctype: 'Quotation Item',
-					parentfield: 'items',
-					parenttype: 'Quotation',
-					__islocal: true,
-					item_code: row.item_code || '',
-					item_name: row.item_name || row.description || '',
-					description: row.description || row.item_name || '',
-					qty: Number(row.qty) || 1,
-					rate: Number(row.rate) || 0,
-				}),
-			)
-
-			const rawPush = Array.prototype.push
-			Object.defineProperty(draftItems, 'push', {
-				enumerable: false,
-				configurable: true,
-				value(...args) {
-					const prepared = args.map((r) => {
-						if (r && typeof r === 'object') {
-							if (!Number(r.qty)) r.qty = 1
-							if (r.rate === '' || r.rate === undefined || r.rate === null) r.rate = 0
-							return enhanceGridRow(r)
-						}
-						return r
-					})
-					return rawPush.apply(this, prepared)
-				},
-			})
-
-			await formDialog({
-				title: __('Create Quotation'),
-				doctype: 'Quotation',
-				size: '3xl',
-				submitLabel: __('Create Quotation'),
-				defaults: {
-					currency,
-					deal_display: (preview.deal_name || dealId) + ' (' + dealId + ')',
-					customer_display: dealer.customer_name || preview.deal_name || dealId,
-					contact_display: contactSummary,
-					partner_type: defaultPartnerType,
-					valid_till: preview.valid_till || '',
-					items: draftItems,
-					terms: '',
-				},
-				required: ['partner_type', 'items'],
-				tabs: [
-					{
-						name: 'main',
-						label: '',
-						sections: [
-							{
-								name: 'summary_section',
-								label: '',
-								hideLabel: true,
-								hideBorder: true,
-								collapsible: false,
-								columns: [
-									{
-										name: 'summary_col_1',
-										fields: [
-											{ fieldname: 'deal_display', fieldtype: 'Read Only', label: __('Deal') },
-										],
-									},
-									{
-										name: 'summary_col_2',
-										fields: [
-											{ fieldname: 'customer_display', fieldtype: 'Read Only', label: __('Customer / Party') },
-										],
-									},
-									{
-										name: 'summary_col_3',
-										fields: [
-											{ fieldname: 'contact_display', fieldtype: 'Read Only', label: __('Primary Contact') },
-										],
-									},
-								],
-							},
-							{
-								name: 'details_section',
-								label: __('Quotation Details'),
-								collapsible: false,
-								columns: [
-									{
-										name: 'details_col_1',
-										fields: [
-											{
-												fieldname: 'partner_type',
-												fieldtype: 'Select',
-												label: __('Customer Type'),
-												options: 'Dealer\nFabrication Partner\nOwn Client',
-												reqd: 1,
-											},
-										],
-									},
-									{
-										name: 'details_col_2',
-										fields: [
-											{ fieldname: 'valid_till', fieldtype: 'Date', label: __('Valid Till') },
-										],
-									},
-								],
-							},
-							{
-								name: 'items_section',
-								label: '',
-								hideLabel: true,
-								collapsible: false,
-								columns: [
-									{
-										name: 'items_col_1',
-										fields: [
-											{
-												fieldname: 'items',
-												fieldtype: 'Table',
-												label: __('Items'),
-												options: 'Quotation Item',
-												reqd: 1,
-											},
-										],
-									},
-								],
-							},
-							{
-								name: 'terms_section',
-								label: '',
-								hideLabel: true,
-								collapsible: false,
-								columns: [
-									{
-										name: 'terms_col_1',
-										fields: [
-											{ fieldname: 'terms', fieldtype: 'Small Text', label: __('Terms and Conditions') },
-										],
-									},
-								],
-							},
-						],
-					},
-				],
-				async onSubmit(data) {
-					const rawRows = Array.isArray(data.items) ? data.items : []
-					const payloadItems = rawRows
-						.map((row) => ({
-							item_code: String(row.item_code || '').trim(),
-							item_name: String(row.item_name || row.description || row.item_code || '').trim(),
-							description: String(row.description || row.item_name || row.item_code || '').trim(),
-							qty: Number(row.qty) || 1,
-							rate: Number(row.rate) || 0,
-						}))
-						.filter((r) => r.item_code || r.item_name)
-
-					if (!payloadItems.length) {
-						throw new Error(__('Please add at least one item to the quotation.'))
-					}
-					const total = payloadItems.reduce(
-						(acc, r) => acc + (Number(r.qty) || 0) * (Number(r.rate) || 0),
-						0,
-					)
-					const res = await call('onebook_fenestration.crm.quotation.create_quotation_from_deal', {
-						crm_deal: dealId,
-						valid_till: data.valid_till || '',
-						partner_type: data.partner_type || 'Dealer',
-						quotation_value: total,
-						terms: data.terms || '',
-						items: JSON.stringify(payloadItems),
-					})
-					toast.success(__('Quotation {0} created', [res.name]))
-					window.dispatchEvent(new CustomEvent('fen:deal-quotation-created', { detail: { crm_deal: dealId } }))
-					return res
-				},
-			})
+			renderDealProjectsBar()
 		}
 
-		const syncDealNavbarActions = async (explicitStatus) => {
-			const [wonStatuses, canCreate] = await Promise.all([
-				getWonStatuses(),
-				getCanCreateQuotation(),
-			])
-			const currentStatus = explicitStatus !== undefined ? explicitStatus : self.doc.status
-			const isWon = Boolean(currentStatus && wonStatuses.includes(currentStatus))
-
-			const nextActions = (self.actions || []).filter((a) => a && a.label !== __('Create Quotation'))
-			if (isWon && canCreate) {
-				nextActions.unshift({
-					label: __('Create Quotation'),
-					icon: 'lucide-file-text',
-					onClick: () => openQuotationDialog(),
-				})
-			}
-			self.actions = nextActions
-
-			window.dispatchEvent(
-				new CustomEvent('fen:deal-status-changed', {
-					detail: { crm_deal: dealId, status: currentStatus, is_confirmed: isWon, can_create: canCreate },
-				}),
+		const syncDealNavbarActions = () => {
+			const nextActions = (self.actions || []).filter(
+				(a) => a && a.label !== __('Create Quotation') && a.label !== __('Create New Project'),
 			)
+			nextActions.unshift({
+				label: __('Create New Project'),
+				icon: 'lucide-folder-plus',
+				onClick: () => {
+					window.location.href = '/fenestration/projects?new=1&crm_deal=' + encodeURIComponent(dealId)
+				},
+			})
+			self.actions = nextActions
 			ensureFenUiEnhancer()
 		}
 
 		this._syncDealNavbarActions = syncDealNavbarActions
+		this._loadDealProjects = loadDealProjects
 
-		// Patch built-in Quotations tab in place with dark/light Frappe UI native cards & View button
+		// Replace built-in Quotations tab with quotations from linked Fenestration Projects.
+		// Clicking any quotation navigates directly to that project's Designs workspace.
 		const QuotationsTab = {
 			name: 'FenestrationQuotationsTab',
 			props: ['doctype', 'docname', 'doc', 'tab'],
 			data() {
 				return {
 					loading: true,
+					error: '',
 					rows: [],
-					canCreate: false,
-					isConfirmed: false,
 				}
 			},
 			mounted() {
@@ -562,39 +583,25 @@ DEAL_QUOTATION_FORM_SCRIPT = (
 				this._onSocket = (data) => {
 					if (!data || data.crm_deal === this.docname) this.load()
 				}
-				this._onLocal = (ev) => {
-					if (!ev?.detail || ev.detail.crm_deal === this.docname) this.load()
-				}
-				this._onStatus = (ev) => {
-					if (ev?.detail && ev.detail.crm_deal === this.docname) {
-						this.isConfirmed = Boolean(ev.detail.is_confirmed)
-						if (typeof ev.detail.can_create === 'boolean') this.canCreate = ev.detail.can_create
-					}
-				}
 				if (socket && socket.on) socket.on('crm_quotation_update', this._onSocket)
-				window.addEventListener('fen:deal-quotation-created', this._onLocal)
-				window.addEventListener('fen:deal-status-changed', this._onStatus)
 			},
 			beforeUnmount() {
 				if (socket && socket.off) socket.off('crm_quotation_update', this._onSocket)
-				window.removeEventListener('fen:deal-quotation-created', this._onLocal)
-				window.removeEventListener('fen:deal-status-changed', this._onStatus)
 			},
 			methods: {
 				async load() {
 					this.loading = true
+					this.error = ''
 					try {
-						const [rows, preview] = await Promise.all([
-							call('onebook_fenestration.crm.quotation.get_deal_quotations', {
-								crm_deal: this.docname,
-							}),
-							call('onebook_fenestration.crm.quotation.get_deal_quotation_preview', {
-								crm_deal: this.docname,
-							}).catch(() => null),
-						])
+						const rows = await call('onebook_fenestration.crm.quotation.get_deal_quotations', {
+							crm_deal: this.docname,
+						})
 						this.rows = Array.isArray(rows) ? rows : []
-						this.canCreate = Boolean(preview && preview.can_create_quotations)
-						this.isConfirmed = Boolean(preview && preview.is_confirmed)
+					} catch (e) {
+						this.error =
+							(Array.isArray(e?.messages) && e.messages[0]) ||
+							e?.message ||
+							__('Could not load quotations.')
 					} finally {
 						this.loading = false
 					}
@@ -603,6 +610,10 @@ DEAL_QUOTATION_FORM_SCRIPT = (
 			render() {
 				if (this.loading && !this.rows.length) {
 					return h('div', { style: 'padding:48px 24px;text-align:center;color:var(--ink-gray-5);font-size:13px;' }, __('Loading...'))
+				}
+
+				if (this.error && !this.rows.length) {
+					return h('div', { style: 'padding:48px 24px;text-align:center;color:var(--ink-red-7);font-size:13px;' }, this.error)
 				}
 
 				if (!this.rows.length) {
@@ -614,10 +625,8 @@ DEAL_QUOTATION_FORM_SCRIPT = (
 								h('div', { style: 'font-size:14px;font-weight:500;color:var(--ink-gray-8);' }, __('No quotations yet')),
 								h(
 									'div',
-									{ style: 'font-size:13px;color:var(--ink-gray-5);max-width:360px;' },
-									this.isConfirmed
-										? __('Use Create Quotation in the top bar to generate a quotation for this Won deal.')
-										: __('Change this deal status to Won to enable Create Quotation.'),
+									{ style: 'font-size:13px;color:var(--ink-gray-5);max-width:380px;' },
+									__('Create a Fenestration Project for this deal and generate a quotation from its designs to see it here.'),
 								),
 							],
 						),
@@ -627,95 +636,62 @@ DEAL_QUOTATION_FORM_SCRIPT = (
 				const cards = this.rows.map((q, idx) => {
 					const st = STATUS_BADGE[q.status] || STATUS_BADGE.Draft
 					const pt = PARTNER_BADGE[q.partner_type] || PARTNER_BADGE.Dealer
-					const dealLabel = q.deal_name || q.crm_deal || ''
-					const custLabel = q.customer_name || q.party_name || ''
-					const showCustomer = custLabel && custLabel !== dealLabel
-					const contactText = [q.contact_display, q.contact_mobile].filter(Boolean).join(' · ')
+					const projLabel =
+						q.project_title && q.project_title !== q.fen_project
+							? q.project_title + ' (' + q.fen_project + ')'
+							: q.fen_project
+					const designLabel = q.design_count === 1 ? __('1 design') : __('{0} designs', [q.design_count || 0])
 					const dateText = q.valid_till
 						? __('Valid till {0}', [q.valid_till])
 						: q.transaction_date || ''
+					const targetUrl = q.url || ('/fenestration/projects/' + encodeURIComponent(q.fen_project))
 					return h('div', { key: q.name }, [
 						h(
-							'div',
+							'a',
 							{
-								style: 'display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 14px;border-radius:8px;',
+								href: targetUrl,
+								class: 'fen-quote-card',
 							},
 							[
-								h(
-									'a',
-									{
-										href: q.url,
-										target: '_blank',
-										rel: 'noopener noreferrer',
-										style: 'display:flex;flex-direction:column;gap:5px;flex:1;min-width:0;text-decoration:none;color:inherit;',
-									},
-									[
-										h('div', { style: 'display:flex;flex-wrap:wrap;align-items:center;gap:8px;' }, [
-											h('span', { style: 'font-weight:500;font-size:14px;color:var(--ink-gray-9);' }, q.name),
-											h(
-												'span',
-												{
-													style: 'font-size:12px;font-weight:500;padding:2px 8px;border-radius:9999px;background:' + st.bg + ';color:' + st.fg + ';',
-												},
-												q.status || 'Draft',
-											),
-											q.partner_type
-												? h(
-														'span',
-														{
-															style: 'font-size:12px;font-weight:500;padding:2px 8px;border-radius:9999px;background:' + pt.bg + ';color:' + pt.fg + ';',
-														},
-														q.partner_type,
-													)
-												: null,
-										]),
-										h('div', { style: 'display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:13px;color:var(--ink-gray-6);' }, [
-											dealLabel ? h('span', { style: 'font-weight:500;color:var(--ink-gray-8);' }, dealLabel) : null,
-											showCustomer && dealLabel ? h('span', { style: 'color:var(--ink-gray-4);' }, '·') : null,
-											showCustomer ? h('span', null, custLabel) : null,
-											contactText ? h('span', { style: 'color:var(--ink-gray-4);' }, '·') : null,
-											contactText ? h('span', { style: 'color:var(--ink-gray-5);' }, contactText) : null,
-										]),
-										h('div', { style: 'display:flex;align-items:center;gap:6px;font-size:13px;color:var(--ink-gray-6);' }, [
-											h(
-												'span',
-												{ style: 'font-weight:600;color:var(--ink-gray-9);font-variant-numeric:tabular-nums;' },
-												formatMoney(q.rounded_total || q.grand_total, q.currency),
-											),
-											dateText ? h('span', { style: 'color:var(--ink-gray-4);' }, '·') : null,
-											dateText ? h('span', null, dateText) : null,
-										]),
-									],
-								),
-								h(
-									'a',
-									{
-										href: q.url,
-										target: '_blank',
-										rel: 'noopener noreferrer',
-										class: 'fen-view-btn',
-									},
-									[
-										h('span', null, __('View')),
+								h('div', { style: 'display:flex;flex-direction:column;gap:5px;flex:1;min-width:0;' }, [
+									h('div', { style: 'display:flex;flex-wrap:wrap;align-items:center;gap:8px;' }, [
+										h('span', { style: 'font-weight:500;font-size:14px;color:var(--ink-gray-9);' }, q.name),
 										h(
-											'svg',
+											'span',
 											{
-												width: '13',
-												height: '13',
-												viewBox: '0 0 24 24',
-												fill: 'none',
-												stroke: 'currentColor',
-												'stroke-width': '1.75',
-												'stroke-linecap': 'round',
-												'stroke-linejoin': 'round',
+												style: 'font-size:12px;font-weight:500;padding:2px 8px;border-radius:9999px;background:' + st.bg + ';color:' + st.fg + ';',
 											},
-											[
-												h('path', { d: 'M7 7h10v10' }),
-												h('path', { d: 'M7 17 17 7' }),
-											],
+											__(q.status || 'Draft'),
 										),
-									],
-								),
+										q.partner_type
+											? h(
+													'span',
+													{
+														style: 'font-size:12px;font-weight:500;padding:2px 8px;border-radius:9999px;background:' + pt.bg + ';color:' + pt.fg + ';',
+													},
+													__(q.partner_type),
+												)
+											: null,
+									]),
+									h('div', { style: 'display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:13px;color:var(--ink-gray-6);' }, [
+										projLabel ? h('span', { style: 'font-weight:500;color:var(--ink-gray-8);' }, projLabel) : null,
+										designLabel ? h('span', { style: 'color:var(--ink-gray-4);' }, '·') : null,
+										designLabel ? h('span', null, designLabel) : null,
+									]),
+									h('div', { style: 'display:flex;align-items:center;gap:6px;font-size:13px;color:var(--ink-gray-6);' }, [
+										h(
+											'span',
+											{ style: 'font-weight:600;color:var(--ink-gray-9);font-variant-numeric:tabular-nums;' },
+											formatMoney(q.rounded_total || q.grand_total, q.currency),
+										),
+										dateText ? h('span', { style: 'color:var(--ink-gray-4);' }, '·') : null,
+										dateText ? h('span', null, dateText) : null,
+									]),
+								]),
+								h('span', { class: 'fen-view-btn' }, [
+									h('span', null, __('Open Designs')),
+									makeArrowVNode(13),
+								]),
 							],
 						),
 						idx < this.rows.length - 1
@@ -735,7 +711,8 @@ DEAL_QUOTATION_FORM_SCRIPT = (
 			component: QuotationsTab,
 		})
 
-		syncDealNavbarActions(this.doc.status)
+		syncDealNavbarActions()
+		loadDealProjects()
 
 		call('crm.fcrm.doctype.erpnext_crm_settings.erpnext_crm_settings.get_customer_link', {
 			crm_deal: dealId,
@@ -744,18 +721,22 @@ DEAL_QUOTATION_FORM_SCRIPT = (
 				if (!customerUrl) return
 				const existing = [...(self.actions || [])]
 				if (!existing.some((a) => a && a.label === __('View Customer'))) {
-					let safeCustomerUrl = customerUrl
+					let safeCustomerUrl = ''
 					try {
 						const parsed = new URL(customerUrl, window.location.origin)
-						if (parsed.pathname.startsWith('/desk/') || parsed.pathname.startsWith('/app/')) {
-							safeCustomerUrl = parsed.pathname + parsed.search
+						if (
+							parsed.origin === window.location.origin &&
+							(parsed.pathname.startsWith('/desk/') || parsed.pathname.startsWith('/app/'))
+						) {
+							safeCustomerUrl = parsed.pathname + parsed.search + parsed.hash
 						}
 					} catch {
-						safeCustomerUrl = customerUrl
+						safeCustomerUrl = ''
 					}
+					if (!safeCustomerUrl) return
 					existing.push({
 						label: __('View Customer'),
-						onClick: () => window.open(safeCustomerUrl, '_blank'),
+						onClick: () => window.open(safeCustomerUrl, '_blank', 'noopener'),
 					})
 					self.actions = existing
 				}
@@ -764,15 +745,22 @@ DEAL_QUOTATION_FORM_SCRIPT = (
 	}
 
 	onRender() {
-		if (this._syncDealNavbarActions) this._syncDealNavbarActions(this.doc.status)
+		if (this.doc && this.doc.__newDocument) return
+		if (this._dealId) window.__fenCurrentDealId = this._dealId
+		if (this._renderDealProjectsBar) window.__fenRenderDealProjectsBar = this._renderDealProjectsBar
+		if (this._syncDealNavbarActions) this._syncDealNavbarActions()
+		if (this._loadDealProjects) this._loadDealProjects()
 	}
 
 	status() {
-		if (this._syncDealNavbarActions) this._syncDealNavbarActions(this.value !== undefined ? this.value : this.doc.status)
+		if (this._loadDealProjects) {
+			setTimeout(() => this._loadDealProjects(), 350)
+		}
 	}
 
 	onSave() {
-		if (this._syncDealNavbarActions) this._syncDealNavbarActions(this.doc.status)
+		if (this._syncDealNavbarActions) this._syncDealNavbarActions()
+		if (this._loadDealProjects) this._loadDealProjects()
 	}
 }
 """
@@ -780,6 +768,9 @@ DEAL_QUOTATION_FORM_SCRIPT = (
 
 LIST_UI_ENHANCER_SCRIPT = (
 	r"""function setupList() {
+	window.__fenCurrentDealId = null
+	window.__fenRenderDealProjectsBar = null
+	document.querySelectorAll('[data-fen-deal-projects]').forEach((el) => el.remove())
 """
 	+ ENHANCER_BOOTSTRAP_JS
 	+ r"""
@@ -792,10 +783,19 @@ LIST_UI_ENHANCER_SCRIPT = (
 LEAD_FORM_UI_SCRIPT = (
 	r"""class CRMLead {
 	onLoad() {
+		window.__fenCurrentDealId = null
+		window.__fenRenderDealProjectsBar = null
+		document.querySelectorAll('[data-fen-deal-projects]').forEach((el) => el.remove())
 """
 	+ ENHANCER_BOOTSTRAP_JS
 	+ r"""
 		ensureFenUiEnhancer()
+	}
+
+	onRender() {
+		window.__fenCurrentDealId = null
+		window.__fenRenderDealProjectsBar = null
+		document.querySelectorAll('[data-fen-deal-projects]').forEach((el) => el.remove())
 	}
 }
 """

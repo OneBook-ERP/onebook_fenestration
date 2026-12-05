@@ -1,9 +1,18 @@
 <script setup lang="ts">
 import { FormControl, Select, toast, useList } from "frappe-ui";
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { profileCatalog, type CatalogProfile } from "@/api";
 import ProfilePickerModal, { type ProfileItem } from "@/components/ProfilePickerModal.vue";
 import GlassPickerModal, { type GlassItem } from "@/components/GlassPickerModal.vue";
+import SeriesSwitchModal from "@/components/SeriesSwitchModal.vue";
+import SmoothCollapse from "@/components/SmoothCollapse.vue";
+import {
+	clearSeriesProfileOverrides,
+	findCompatibleSeries,
+	parseSupportedProducts,
+	type SeriesCatalogEntry,
+	type SupportedProduct,
+} from "@/design/seriesSwitch";
 import { grillConfig, type Grill } from "@/design/grill";
 import { exhaustCut, steelThickness } from "@/design/exhaustCut";
 import { DEFAULT_LOUVER_WIDTH } from "@/design/louverGeometry";
@@ -11,14 +20,7 @@ import { layoutGeom } from "@/design/geometry";
 import { getNode, moveSplit, removeSplit, setLeaf, setSize } from "@/design/tree";
 import { panelLabel } from "@/design/typology";
 import { transformedPathViewBox } from "@/design/svgBounds";
-import type {
-	ColorMode,
-	DesignNode,
-	FrameConfig,
-	LeafNode,
-	SashConfig,
-	SplitNode,
-} from "@/design/types";
+import type { DesignNode, FrameConfig, LeafNode, SashConfig, SplitNode } from "@/design/types";
 import { profileThumbTransform } from "@/studio/sectionSvg";
 import { useDesignerStore } from "@/stores/designer";
 
@@ -38,8 +40,10 @@ const meta = defineModel<Meta>("meta", { required: true });
 const props = defineProps<{
 	refError?: string;
 	refReadonly?: boolean;
+	designLoadSeq?: number;
 	finishes?: { name: string; finish_name: string; color?: string; finish_type?: string }[];
 	seriesVersions?: { name: string; series: string; version_note?: string }[];
+	seriesCatalog?: SeriesCatalogEntry[];
 }>();
 const store = useDesignerStore();
 
@@ -82,25 +86,25 @@ const profileList = useList<{
 });
 
 const catalogRows = ref<CatalogProfile[]>([]);
-async function loadProfileCatalog() {
-	const rows: CatalogProfile[] = [];
-	let start = 0;
-	for (;;) {
-		let res;
-		try {
-			res = await profileCatalog(store.seriesVersion, start);
-		} catch {
-			break;
-		}
-		if (!res.ok || !res.items) break;
-		rows.push(...res.items);
-		if (res.next_start == null) break;
-		start = res.next_start;
-	}
-	catalogRows.value = rows;
+let loadedCatalog = false;
+let loadedCatalogSeries = "";
+let inFlightCatalogLoad: Promise<void> | null = null;
+
+function applyCatalogMeta(rows: CatalogProfile[]) {
+	const activeSeries = activeSeriesBrand.value.toLowerCase();
+	const exactSeries = loadedCatalogSeries === store.seriesVersion;
+	const resolvedRows = exactSeries
+		? rows
+		: rows.map((r) => ({
+				...r,
+				current_series: r.series
+					? !activeSeries || r.series.toLowerCase() === activeSeries
+					: r.current_series !== false,
+		  }));
+	catalogRows.value = resolvedRows;
 	const widths: Record<string, number> = {};
 	const roleDefaults: Record<string, string> = {};
-	for (const r of rows) {
+	for (const r of resolvedRows) {
 		if (!r.profile_code) continue;
 		const face = Number(r.width_mm) || 0;
 		if (face > 0) widths[r.profile_code] = face;
@@ -110,6 +114,50 @@ async function loadProfileCatalog() {
 		}
 	}
 	store.setCatalogProfileMeta(widths, roleDefaults);
+}
+
+async function loadProfileCatalog(force = false) {
+	if (inFlightCatalogLoad) {
+		await inFlightCatalogLoad;
+		if (!force) {
+			applyCatalogMeta(catalogRows.value);
+			return;
+		}
+	}
+	if (loadedCatalog && !force) {
+		applyCatalogMeta(catalogRows.value);
+		return;
+	}
+	const reqSeries = store.seriesVersion;
+	const task = (async () => {
+		const rows: CatalogProfile[] = [];
+		let start = 0;
+		let hadSuccess = false;
+		for (;;) {
+			let res;
+			try {
+				res = await profileCatalog(reqSeries, start);
+			} catch {
+				break;
+			}
+			if (!res.ok || !res.items) break;
+			hadSuccess = true;
+			rows.push(...res.items);
+			if (res.next_start == null) break;
+			start = res.next_start;
+		}
+		if (hadSuccess) {
+			loadedCatalog = true;
+			loadedCatalogSeries = reqSeries;
+		}
+		applyCatalogMeta(rows);
+	})();
+	inFlightCatalogLoad = task;
+	try {
+		await task;
+	} finally {
+		if (inFlightCatalogLoad === task) inFlightCatalogLoad = null;
+	}
 }
 onMounted(() => void loadProfileCatalog());
 watch(
@@ -397,7 +445,7 @@ function getProfileDisplayLabel(
 }
 
 async function refreshProfileCatalog() {
-	await Promise.all([loadProfileCatalog(), Promise.resolve(profileList.reload?.())]);
+	await Promise.all([loadProfileCatalog(true), Promise.resolve(profileList.reload?.())]);
 }
 
 defineExpose({ openProfilePicker, promptProfilePickers, refreshProfileCatalog });
@@ -518,9 +566,22 @@ const barProfileOptions = computed(() =>
 	buildProfileOptions(selectedBarRole.value, barProfileValue.value)
 );
 
-const beadedCells = computed(() =>
-	geom.value.cells.filter((c) => c.node.type === "fixed" && !c.node.fan && c.node.bead !== false)
-);
+const beadedCells = computed(() => {
+	const memberPaths = new Set(
+		(store.result?.members ?? [])
+			.filter((m) => m.role === "bead" || m.role === "glass_adaptor")
+			.map((m) => m.path)
+			.filter(Boolean)
+	);
+	return geom.value.cells.filter(
+		(c) =>
+			!c.node.fan &&
+			c.node.bead !== false &&
+			(c.node.type === "fixed" ||
+				(c.node.type === "sash" && c.node.sashConfig === "door") ||
+				memberPaths.has(c.path))
+	);
+});
 const scopedBeadCell = computed(() => {
 	if (isBeadSelected.value && effectiveCellPath.value) {
 		return beadedCells.value.find((c) => c.path === effectiveCellPath.value) ?? null;
@@ -551,54 +612,6 @@ const beadProfileValue = computed(() => {
 	);
 });
 const beadProfileOptions = computed(() => buildProfileOptions("bead", beadProfileValue.value));
-
-const beadJointOptions = [
-	{ label: "Mitre 45°", value: "m" },
-	{ label: "Butt 90° (client sheet)", value: "b" },
-];
-const beadJointValue = computed(() => store.design.beadJoint || "m");
-function onSetBeadJoint(val: string) {
-	store.apply((d) => ({ ...d, beadJoint: val as "m" | "b" }));
-}
-
-const beadOffsetAlong = computed(() => {
-	const beadCode = beadProfileValue.value !== NONE ? beadProfileValue.value : undefined;
-	const mapEntry =
-		(beadCode && store.design.sectionMap?.[`bead:${beadCode}`]) ||
-		store.design.sectionMap?.["bead"];
-	if (mapEntry && typeof mapEntry.offsetAlong === "number") return mapEntry.offsetAlong;
-	return store.design.beadOffset?.along ?? 0;
-});
-
-const beadOffsetDepth = computed(() => {
-	const beadCode = beadProfileValue.value !== NONE ? beadProfileValue.value : undefined;
-	const mapEntry =
-		(beadCode && store.design.sectionMap?.[`bead:${beadCode}`]) ||
-		store.design.sectionMap?.["bead"];
-	if (mapEntry && typeof mapEntry.offsetDepth === "number") return mapEntry.offsetDepth;
-	if (store.design.beadOffset?.depth !== undefined) return store.design.beadOffset.depth;
-	return 23;
-});
-
-function onSetBeadOffset(along: number, depth: number) {
-	store.apply((d) => {
-		const beadCode =
-			beadProfileValue.value !== NONE
-				? beadProfileValue.value
-				: d.profiles?.bead || d.beadProfileId;
-		const nextMap = { ...(d.sectionMap ?? {}) };
-		const key = beadCode ? `bead:${beadCode}` : "bead";
-		const existing = nextMap[key] ?? {
-			offsetAlong: 0,
-			offsetDepth: 23,
-			rotation: 0,
-			flipX: false,
-			flipY: false,
-		};
-		nextMap[key] = { ...existing, offsetAlong: along, offsetDepth: depth };
-		return { ...d, beadOffset: { along, depth }, sectionMap: nextMap };
-	});
-}
 
 const globalHingeOptions = [
 	{ label: "Auto (outer sides)", value: "auto" },
@@ -856,35 +869,42 @@ function finishColorFor(code: string | number | undefined): string {
 	return (props.finishes ?? []).find((f) => f.name === String(code ?? ""))?.color || "#8A8F98";
 }
 
-function onSelectWholeFinish(code: string) {
-	if (store.design.colorMode !== "dual" && store.design.finishOutside) {
-		store.apply((d) => {
-			const { finishOutside: _, ...rest } = d;
-			return rest;
-		});
-	}
-	store.setFinish(code);
+const activeSupportedProducts = computed<SupportedProduct[]>(() => {
+	const fromInfo = parseSupportedProducts(store.seriesInfo?.supported_products);
+	if (fromInfo.length) return fromInfo;
+	const fromCatalog = (props.seriesCatalog ?? []).find(
+		(s) => s.series === activeSeriesBrand.value || s.version === store.seriesVersion
+	)?.supported_products;
+	return fromCatalog ?? [];
+});
+
+const supportsDoor = computed(() => {
+	const supported = activeSupportedProducts.value;
+	if (!supported.length) return true;
+	const targetProduct: SupportedProduct = store.design.isSliding ? "Sliding Door" : "Door";
+	return supported.includes(targetProduct);
+});
+
+const seriesSwitchPrompt = ref<{
+	targetProduct: SupportedProduct;
+	candidates: SeriesCatalogEntry[];
+	onConfirm: (chosen: SeriesCatalogEntry) => void;
+} | null>(null);
+
+function confirmSeriesSwitchPrompt(chosen: SeriesCatalogEntry) {
+	const prompt = seriesSwitchPrompt.value;
+	seriesSwitchPrompt.value = null;
+	if (!prompt) return;
+	prompt.onConfirm(chosen);
 }
 
-const colorMode = computed<ColorMode>(() => store.design.colorMode ?? "single");
-function setColorMode(mode: ColorMode) {
-	store.apply((d) => ({
-		...d,
-		colorMode: mode,
-		finishOutside: mode === "dual" ? d.finishOutside || store.finish || undefined : undefined,
-	}));
-}
-function setOutsideFinish(code: string) {
-	store.apply((d) => ({
-		...d,
-		colorMode: "dual",
-		finishOutside: code || undefined,
-	}));
+function cancelSeriesSwitchPrompt() {
+	seriesSwitchPrompt.value = null;
 }
 
 const frameConfig = computed<FrameConfig>(() => store.design.frameConfig ?? "4-side");
-function warnIfUnsupportedProduct(product: "Window" | "Door" | "Sliding Window" | "Sliding Door") {
-	const supported = store.seriesInfo?.supported_products ?? [];
+function warnIfUnsupportedProduct(product: SupportedProduct) {
+	const supported = activeSupportedProducts.value;
 	if (!supported.length || supported.includes(product)) return;
 	toast.warning(
 		`Series ${
@@ -895,13 +915,39 @@ function warnIfUnsupportedProduct(product: "Window" | "Door" | "Sliding Window" 
 	);
 }
 function setFrameConfig(cfg: FrameConfig) {
+	if (cfg !== "4-side") {
+		const targetProduct: SupportedProduct = store.design.isSliding ? "Sliding Door" : "Door";
+		const supported = activeSupportedProducts.value;
+		if (supported.length && !supported.includes(targetProduct)) {
+			const candidates = findCompatibleSeries(
+				props.seriesCatalog ?? [],
+				targetProduct,
+				activeSeriesBrand.value
+			);
+			if (candidates.length) {
+				seriesSwitchPrompt.value = {
+					targetProduct,
+					candidates,
+					onConfirm: (chosen) => {
+						store.apply((d) => ({
+							...clearSeriesProfileOverrides(d),
+							frameConfig: cfg,
+						}));
+						store.setSeriesVersion(chosen.version);
+						toast.success(
+							`Switched to ${chosen.series} for ${targetProduct} assembly`
+						);
+					},
+				};
+				return;
+			}
+			warnIfUnsupportedProduct(targetProduct);
+		}
+	}
 	store.apply((d) => ({
 		...d,
 		frameConfig: cfg,
 	}));
-	if (cfg !== "4-side") {
-		warnIfUnsupportedProduct(store.design.isSliding ? "Sliding Door" : "Door");
-	}
 }
 const frameSidesList = computed(() => {
 	const all: { side: "T" | "L" | "B" | "R"; label: string }[] = [
@@ -1268,8 +1314,6 @@ const split = computed<SplitNode | null>(() => {
 	return n && n.type === "split" ? n : null;
 });
 
-const activeIssues = computed(() => store.result?.issues ?? []);
-
 function num(e: Event): number {
 	return Number((e.target as HTMLInputElement).value);
 }
@@ -1346,47 +1390,6 @@ const inactiveSegmentStyle = {
 	cursor: "pointer",
 	color: "#5b6472",
 };
-
-const syncBaseStyle = {
-	fontSize: "12px",
-	borderRadius: "6px",
-	padding: "3px 10px",
-	border: "none",
-	cursor: "pointer",
-};
-
-const syncOnStyle = {
-	...syncBaseStyle,
-	fontWeight: "600",
-	color: "#ffffff",
-	background: "#1d6fdc",
-};
-
-const syncOffStyle = {
-	...syncBaseStyle,
-	fontWeight: "500",
-	color: "#5b6472",
-	background: "#eef0f3",
-};
-
-function onResetBead() {
-	store.apply((d) => {
-		const next = { ...(d.sectionMap ?? {}) };
-		for (const k of Object.keys(next)) {
-			if (k.toLowerCase().includes("bead")) {
-				delete next[k];
-			}
-		}
-		return { ...d, sectionMap: next };
-	});
-}
-
-function onSetBeadAsDefault() {
-	const code = beadProfileValue.value;
-	if (code && code !== NONE) {
-		store.setProfile("bead", "bead", code);
-	}
-}
 
 const hasObjectSelected = computed(
 	() =>
@@ -1482,32 +1485,6 @@ function patchCell(path: string, patch: Partial<LeafNode>) {
 		store.select(path);
 	}
 }
-
-function patchGlassBead(bead: boolean) {
-	const wasNotOn = glassScopeBeadState.value !== "on";
-	if (selectedGlassCell.value || glassCells.value.length <= 1) {
-		if (activeGlassCell.value) patchCell(activeGlassCell.value.path, { bead });
-	} else {
-		for (const cell of glassCells.value) {
-			if (cell.node.type !== "louver") patchCell(cell.path, { bead });
-		}
-	}
-	if (bead && wasNotOn) {
-		promptProfilePickers([{ role: "bead", targetKey: activeBeadTargetKey.value }]);
-	}
-}
-
-const glassScopeBeadState = computed<"on" | "off" | "mixed">(() => {
-	if (selectedGlassCell.value || glassCells.value.length <= 1) {
-		const c = activeGlassCell.value;
-		return c && c.node.bead === false ? "off" : "on";
-	}
-	const nonLouvers = glassCells.value.filter((c) => c.node.type !== "louver");
-	if (!nonLouvers.length) return "on";
-	const allOn = nonLouvers.every((c) => c.node.bead !== false);
-	const allOff = nonLouvers.every((c) => c.node.bead === false);
-	return allOn ? "on" : allOff ? "off" : "mixed";
-});
 
 function onGlassPickerSelect(code: string) {
 	if (!code || code === MIXED_GLASS) return;
@@ -1933,10 +1910,75 @@ const openAccordion = ref<AccordionKey | null>("basic");
 const flyoutOpen = ref(false);
 const flyoutKey = ref<ProfileRowKey | "finish" | null>(null);
 const openFrameSide = ref<"T" | "L" | "B" | "R" | null>("T");
+const sidebarAccordionAnimate = ref(true);
+const flyoutInnerAnimate = ref(true);
+let suppressSelectionOpen = false;
+let suppressEmptySelectionClose = false;
+let flyoutAnimTimer: ReturnType<typeof setTimeout> | null = null;
+let sidebarAnimTimer: ReturnType<typeof setTimeout> | null = null;
+
+function pauseSidebarAccordionAnim(ms = 260) {
+	sidebarAccordionAnimate.value = false;
+	if (sidebarAnimTimer) clearTimeout(sidebarAnimTimer);
+	sidebarAnimTimer = setTimeout(() => {
+		sidebarAccordionAnimate.value = true;
+		sidebarAnimTimer = null;
+	}, ms);
+}
+
+function freezeFlyoutInnerAnim(ms = 280) {
+	flyoutInnerAnimate.value = false;
+	if (flyoutAnimTimer) clearTimeout(flyoutAnimTimer);
+	flyoutAnimTimer = setTimeout(() => {
+		flyoutInnerAnimate.value = true;
+		flyoutAnimTimer = null;
+	}, ms);
+}
+
+function onFlyoutAfterEnter() {
+	if (flyoutAnimTimer) {
+		clearTimeout(flyoutAnimTimer);
+		flyoutAnimTimer = null;
+	}
+	flyoutInnerAnimate.value = true;
+}
+
+function onFlyoutLeaveStart() {
+	flyoutInnerAnimate.value = false;
+	if (flyoutAnimTimer) {
+		clearTimeout(flyoutAnimTimer);
+		flyoutAnimTimer = null;
+	}
+}
+
+onBeforeUnmount(() => {
+	if (flyoutAnimTimer) clearTimeout(flyoutAnimTimer);
+	if (sidebarAnimTimer) clearTimeout(sidebarAnimTimer);
+});
+
+watch(
+	() => props.designLoadSeq,
+	() => {
+		suppressSelectionOpen = true;
+		pauseSidebarAccordionAnim(120);
+		openProfileDropdown.value = null;
+		openGlazeDropdown.value = null;
+		flyoutOpen.value = false;
+		flyoutKey.value = null;
+		flyDraft = null;
+		flyDraftSnap.value = null;
+		lastFlyTargetSig = "";
+		finishDraft.value = null;
+		openAccordion.value = "basic";
+		void nextTick(() => {
+			suppressSelectionOpen = false;
+		});
+	},
+	{ flush: "sync" }
+);
 
 const colorSearch = ref("");
 const colorSortAsc = ref(true);
-const colorDualTarget = ref<"in" | "out">("in");
 const openFinishGroup = ref<string>("Powder Coat");
 
 const groupedFinishes = computed(() => {
@@ -1974,35 +2016,15 @@ watch(
 	{ immediate: true }
 );
 
-const finishDraft = ref<{ colorMode: ColorMode; finish: string; finishOutside?: string } | null>(
-	null
-);
+const finishDraft = ref<{ finish: string } | null>(null);
 
 function initFinishDraft() {
 	finishDraft.value = {
-		colorMode: store.design.colorMode ?? "single",
 		finish: store.finish || "",
-		finishOutside: store.design.finishOutside,
 	};
 }
 
-const draftColorMode = computed<ColorMode>(() => finishDraft.value?.colorMode ?? colorMode.value);
 const draftFinish = computed(() => finishDraft.value?.finish ?? store.finish);
-const draftFinishOutside = computed(
-	() => finishDraft.value?.finishOutside ?? store.design.finishOutside
-);
-
-function setDraftColorMode(mode: ColorMode) {
-	if (!finishDraft.value) initFinishDraft();
-	finishDraft.value = {
-		...finishDraft.value!,
-		colorMode: mode,
-		finishOutside:
-			mode === "dual"
-				? finishDraft.value!.finishOutside || finishDraft.value!.finish || undefined
-				: undefined,
-	};
-}
 
 function toggleFinishGroup(name: string) {
 	openFinishGroup.value = openFinishGroup.value === name ? "" : name;
@@ -2010,23 +2032,12 @@ function toggleFinishGroup(name: string) {
 
 function pickFinishSwatch(code: string) {
 	if (!finishDraft.value) initFinishDraft();
-	if (finishDraft.value!.colorMode === "dual" && colorDualTarget.value === "out") {
-		finishDraft.value = { ...finishDraft.value!, finishOutside: code || undefined };
-		return;
-	}
 	finishDraft.value = {
-		...finishDraft.value!,
-		colorMode:
-			finishDraft.value!.colorMode === "none" ? "single" : finishDraft.value!.colorMode,
 		finish: code,
 	};
 }
 
 function isSwatchActive(code: string): boolean {
-	if (draftColorMode.value === "none") return false;
-	if (draftColorMode.value === "dual" && colorDualTarget.value === "out") {
-		return (draftFinishOutside.value || draftFinish.value) === code;
-	}
 	return draftFinish.value === code;
 }
 
@@ -2075,17 +2086,42 @@ const PANEL_ITEMS = [
 	"STEEL SECURITY SHEET",
 ];
 const glazeItemType = ref<"Glass" | "Panel">("Glass");
-const glazeThickness = ref<string>("all");
+const glazeThickness = ref<string>("5");
+const openGlazeDropdown = ref<"type" | "thickness" | "glass" | "panel" | null>(null);
 const glazeTargets = ref<string[]>([]);
 const openBeadSide = ref<"Top" | "Left" | "Bottom" | "Right" | null>("Top");
 
+const seriesGlassRows = computed(() => {
+	const codes = store.seriesInfo?.glasses;
+	return (glassList.data ?? []).filter((g) => !codes || codes.includes(g.name));
+});
+
+const availableGlassThicknesses = computed(() => {
+	const set = new Set<number>();
+	for (const g of seriesGlassRows.value) {
+		const t = Number(g.thickness_mm);
+		if (Number.isFinite(t) && t > 0) set.add(t);
+	}
+	return Array.from(set).sort((a, b) => a - b);
+});
+
 watch(
-	activeGlassCell,
-	(cell) => {
+	[activeGlassCell, availableGlassThicknesses],
+	([cell, thicknesses]) => {
 		if (cell?.node.itemType === "Panel" || cell?.node.addon === "Panel") {
 			glazeItemType.value = "Panel";
 		} else {
 			glazeItemType.value = "Glass";
+		}
+		const code = cell?.node.glass;
+		const row = (glassList.data ?? []).find((g) => g.name === code);
+		const rowT = Number(row?.thickness_mm);
+		if (Number.isFinite(rowT) && rowT > 0 && thicknesses.includes(rowT)) {
+			glazeThickness.value = String(rowT);
+		} else if (thicknesses.includes(5)) {
+			glazeThickness.value = "5";
+		} else if (thicknesses.length) {
+			glazeThickness.value = String(thicknesses[0]);
 		}
 	},
 	{ immediate: true }
@@ -2102,22 +2138,23 @@ watch(
 	{ immediate: true }
 );
 
-const availableGlassThicknesses = computed(() => {
-	const set = new Set<number>();
-	for (const g of glassList.data ?? []) {
-		const t = Number(g.thickness_mm);
-		if (Number.isFinite(t) && t > 0) set.add(t);
-	}
-	return Array.from(set).sort((a, b) => a - b);
+const filteredGlassList = computed(() => {
+	const rows = seriesGlassRows.value;
+	const targetT = Number(glazeThickness.value);
+	const matched = rows.filter((g) => Number(g.thickness_mm) === targetT);
+	return matched.length ? matched : rows;
 });
 
-const filteredGlassList = computed(() => {
-	const codes = store.seriesInfo?.glasses;
-	const rows = (glassList.data ?? []).filter((g) => !codes || codes.includes(g.name));
-	if (glazeThickness.value === "all") return rows;
-	const targetT = Number(glazeThickness.value);
-	return rows.filter((g) => Number(g.thickness_mm) === targetT);
-});
+function selectGlazeThickness(nextT: string) {
+	glazeThickness.value = nextT;
+	openGlazeDropdown.value = null;
+	const targetT = Number(nextT);
+	const matching = seriesGlassRows.value.filter((g) => Number(g.thickness_mm) === targetT);
+	const curCode = activeGlassCell.value?.node.glass;
+	if (matching.length && !matching.some((g) => g.name === curCode)) {
+		applyGlassToTargets(matching[0].name);
+	}
+}
 
 function toggleGlazeAll() {
 	const allPaths = glassCells.value.map((c) => c.path);
@@ -2126,6 +2163,7 @@ function toggleGlazeAll() {
 	} else {
 		glazeTargets.value = allPaths;
 	}
+	suppressEmptySelectionClose = true;
 	store.select("");
 }
 
@@ -2137,7 +2175,7 @@ function toggleGlazeCell(path: string) {
 	} else {
 		glazeTargets.value = [...glazeTargets.value, path];
 	}
-	store.select(path);
+	store.select(`GLASS:${path}`);
 }
 
 function onChangeGlazeItemType(nextType: "Glass" | "Panel") {
@@ -2208,8 +2246,8 @@ function applyGlassToTargets(code: string) {
 				next = setLeaf(next, p, {
 					...(rest as LeafNode),
 					glass: code,
-					itemType: "Glass",
-					bead: true,
+					...(cur.itemType !== undefined ? { itemType: "Glass" } : {}),
+					...(cur.bead !== undefined ? { bead: true } : {}),
 				});
 			}
 		}
@@ -2327,6 +2365,38 @@ const autoBeadGasketPreview = computed(() => {
 	};
 });
 
+const beadUsageSummary = computed(() => {
+	const grouped = new Map<
+		string,
+		{ code: string; title: string; role: string; panels: Set<string>; qty: number }
+	>();
+	for (const m of store.result?.members ?? []) {
+		if (m.role !== "bead" && m.role !== "glass_adaptor") continue;
+		const resolved = resolveProfilePreview(m.role === "bead" ? "bead" : "sash", m.profile);
+		const code = resolved.code || m.profile;
+		const key = `${m.role}:${code}`;
+		let entry = grouped.get(key);
+		if (!entry) {
+			entry = {
+				code,
+				title: resolved.title || m.profile,
+				role: m.role === "bead" ? "Glazing Bead" : "Sash Adaptor / Bead",
+				panels: new Set<string>(),
+				qty: 0,
+			};
+			grouped.set(key, entry);
+		}
+		if (m.panel) entry.panels.add(m.panel);
+		entry.qty += 1;
+	}
+	const profiles = Array.from(grouped.values()).map((entry) => ({
+		...entry,
+		panelsText: Array.from(entry.panels).join(", "),
+	}));
+
+	return { profiles };
+});
+
 const FRAME_CONFIG_OPTIONS = [
 	{ label: "4 SideOuterFrame", value: "4-side" },
 	{ label: "3 SideOuterFrame", value: "3-side" },
@@ -2336,6 +2406,13 @@ const SASH_CONFIG_OPTIONS = [
 	{ label: "Casement Window Sash", value: "window" },
 	{ label: "Casement Door Sash", value: "door" },
 ];
+const sashConfigOptions = computed(() => {
+	const isAlreadyDoor =
+		activeSashCell.value?.node.type === "sash" &&
+		activeSashCell.value.node.sashConfig === "door";
+	if (supportsDoor.value || isAlreadyDoor) return SASH_CONFIG_OPTIONS;
+	return SASH_CONFIG_OPTIONS.filter((opt) => opt.value !== "door");
+});
 const SLIDE_MODE_OPTIONS = [
 	{ label: "Sliding Sash", value: "sliding" },
 	{ label: "Fixed Panel", value: "fixed" },
@@ -2362,26 +2439,136 @@ function normalizedHingeStay(node: LeafNode): string {
 	return "None";
 }
 
+const sashConfigModal = ref<{
+	targetConfig: SashConfig;
+	sourcePath: string;
+	selectedPaths: string[];
+} | null>(null);
+
+function applySashConfigToPaths(
+	paths: string[],
+	next: SashConfig,
+	targetSeries?: SeriesCatalogEntry
+) {
+	if (!paths.length) return;
+	let sampleNode: LeafNode | undefined;
+	store.apply((d) => {
+		let cur = targetSeries ? clearSeriesProfileOverrides(d) : d;
+		for (const p of paths) {
+			try {
+				const current = getNode(cur, p);
+				if (!current || current.type !== "sash") continue;
+				if (!sampleNode) sampleNode = current;
+				const patch: Partial<LeafNode> = {
+					sashConfig: next,
+					bead: next === "door",
+					hingeStay: next === "door" ? "Hinges" : current.hingeStay,
+					activeLeaf: next === "door" ? current.activeLeaf ?? true : undefined,
+					handleItem: next === "door" ? DOOR_HANDLE_SETS[0] : DOOR_HANDLE_SETS[1],
+					hingeItem: next === "door" ? DOOR_HINGE_ITEMS[0] : current.hingeItem,
+				};
+				const merged = Object.fromEntries(
+					Object.entries({ ...current, ...patch }).filter(([, v]) => v !== undefined)
+				) as unknown as LeafNode;
+				cur = setLeaf(cur, p, merged);
+			} catch {
+				// ignore missing cell path
+			}
+		}
+		return cur;
+	});
+	if (targetSeries) {
+		store.setSeriesVersion(targetSeries.version);
+		toast.success(`Switched to ${targetSeries.series}`);
+	} else {
+		warnIfUnsupportedProduct(
+			next === "door"
+				? sampleNode?.type === "sash" && sampleNode.isSliding
+					? "Sliding Door"
+					: "Door"
+				: sampleNode?.type === "sash" && sampleNode.isSliding
+				? "Sliding Window"
+				: "Window"
+		);
+	}
+}
+
+function proceedSashConfigChange(paths: string[], next: SashConfig, sampleNode?: LeafNode) {
+	if (next === "door") {
+		const isSliding = sampleNode?.type === "sash" && Boolean(sampleNode.isSliding);
+		const targetProduct: SupportedProduct = isSliding ? "Sliding Door" : "Door";
+		const supported = activeSupportedProducts.value;
+		if (supported.length && !supported.includes(targetProduct)) {
+			const candidates = findCompatibleSeries(
+				props.seriesCatalog ?? [],
+				targetProduct,
+				activeSeriesBrand.value
+			);
+			if (candidates.length) {
+				seriesSwitchPrompt.value = {
+					targetProduct,
+					candidates,
+					onConfirm: (chosen) => applySashConfigToPaths(paths, next, chosen),
+				};
+				return;
+			}
+		}
+	}
+	applySashConfigToPaths(paths, next);
+}
+
 function onChangeSashConfig(cell: { path: string; node: LeafNode }, val: unknown) {
 	if (cell.node.type !== "sash") return;
 	const next = String(val ?? "window") as SashConfig;
+	if ((cell.node.sashConfig ?? "window") === next) return;
+	if (sashCells.value.length > 1) {
+		sashConfigModal.value = {
+			targetConfig: next,
+			sourcePath: cell.path,
+			selectedPaths: [cell.path],
+		};
+		return;
+	}
+	proceedSashConfigChange([cell.path], next, cell.node);
+}
+
+function toggleSashConfigModalPath(path: string) {
+	const modal = sashConfigModal.value;
+	if (!modal) return;
+	const exists = modal.selectedPaths.includes(path);
+	modal.selectedPaths = exists
+		? modal.selectedPaths.filter((p) => p !== path)
+		: [...modal.selectedPaths, path];
+}
+
+function selectAllSashConfigModal() {
+	const modal = sashConfigModal.value;
+	if (!modal) return;
+	const allPaths = sashCells.value.map((c) => c.path);
+	modal.selectedPaths =
+		modal.selectedPaths.length === allPaths.length ? [modal.sourcePath] : allPaths;
+}
+
+function confirmSashConfigModal() {
+	const modal = sashConfigModal.value;
+	if (!modal || !modal.selectedPaths.length) return;
+	const { selectedPaths, targetConfig, sourcePath } = modal;
+	sashConfigModal.value = null;
+	const src = sashCells.value.find((c) => c.path === sourcePath)?.node;
+	proceedSashConfigChange(selectedPaths, targetConfig, src);
+}
+
+function cancelSashConfigModal() {
+	sashConfigModal.value = null;
+}
+
+function toggleDoorLeafRole(cell: { path: string; node: LeafNode }) {
+	if (cell.node.type !== "sash") return;
+	const nextActive = cell.node.activeLeaf === false;
 	patchCell(cell.path, {
-		sashConfig: next,
-		bead: next === "door",
-		hingeStay: next === "door" ? "Hinges" : cell.node.hingeStay,
-		activeLeaf: next === "door" ? cell.node.activeLeaf ?? true : undefined,
-		handleItem: next === "door" ? DOOR_HANDLE_SETS[0] : DOOR_HANDLE_SETS[1],
-		hingeItem: next === "door" ? DOOR_HINGE_ITEMS[0] : cell.node.hingeItem,
+		activeLeaf: nextActive,
+		handleItem: nextActive ? cell.node.handleItem || DOOR_HANDLE_SETS[0] : undefined,
 	});
-	warnIfUnsupportedProduct(
-		next === "door"
-			? cell.node.isSliding
-				? "Sliding Door"
-				: "Door"
-			: cell.node.isSliding
-			? "Sliding Window"
-			: "Window"
-	);
 }
 
 function onChangeHingeStay(cell: { path: string }, val: unknown) {
@@ -2396,101 +2583,235 @@ interface FlyDraft {
 	design: ReturnType<typeof structuredClone<typeof store.design>>;
 	finish: string;
 	seriesVersion: string;
+	pastLength: number;
+	future: typeof store.future;
+	dirty: boolean;
 }
 let flyDraft: FlyDraft | null = null;
+let lastFlyTargetSig = "";
+const flyDraftSnap = ref<{
+	designJson: string;
+	finish: string;
+	seriesVersion: string;
+} | null>(null);
 
-function captureFlyDraft() {
+function canonicalDesignJson(val: unknown): string {
+	if (val === null || typeof val !== "object") return JSON.stringify(val);
+	if (Array.isArray(val)) return `[${val.map(canonicalDesignJson).join(",")}]`;
+	const keys = Object.keys(val as Record<string, unknown>)
+		.filter((k) => (val as Record<string, unknown>)[k] !== undefined)
+		.sort();
+	return `{${keys
+		.map((k) => `${JSON.stringify(k)}:${canonicalDesignJson((val as Record<string, unknown>)[k])}`)
+		.join(",")}}`;
+}
+
+const hasFinishChanges = computed(
+	() =>
+		Boolean(finishDraft.value) &&
+		draftFinish.value !== (flyDraftSnap.value?.finish ?? store.finish)
+);
+
+const hasFlyoutChanges = computed(() => {
+	const snap = flyDraftSnap.value;
+	if (!snap) return false;
+	return (
+		store.finish !== snap.finish ||
+		store.seriesVersion !== snap.seriesVersion ||
+		canonicalDesignJson(store.design) !== snap.designJson
+	);
+});
+
+function captureFlyDraft(sig = lastFlyTargetSig) {
 	if (flyDraft) return;
 	try {
+		const raw = JSON.stringify(store.design);
 		flyDraft = {
-			design: structuredClone(JSON.parse(JSON.stringify(store.design))),
+			design: structuredClone(JSON.parse(raw)),
+			finish: store.finish,
+			seriesVersion: store.seriesVersion,
+			pastLength: store.past.length,
+			future: [...store.future],
+			dirty: store.dirty,
+		};
+		flyDraftSnap.value = {
+			designJson: canonicalDesignJson(store.design),
 			finish: store.finish,
 			seriesVersion: store.seriesVersion,
 		};
+		lastFlyTargetSig = sig;
 	} catch {
 		flyDraft = null;
+		flyDraftSnap.value = null;
+	}
+}
+
+function resetAndCaptureFlyDraft(sig: string) {
+	flyDraft = null;
+	flyDraftSnap.value = null;
+	captureFlyDraft(sig);
+}
+
+function restoreFlyDraftSilently(snap: FlyDraft) {
+	const designChanged =
+		canonicalDesignJson(store.design) !== canonicalDesignJson(snap.design);
+	if (designChanged) {
+		store.setDesign(snap.design);
+	}
+	store.past = store.past.slice(0, snap.pastLength);
+	store.future = [...snap.future];
+	store.dirty = snap.dirty;
+	if (store.finish !== snap.finish) {
+		store.setFinish(snap.finish);
+		store.dirty = snap.dirty;
+	}
+	if (store.seriesVersion !== snap.seriesVersion) {
+		if (snap.seriesVersion) store.setSeriesVersion(snap.seriesVersion);
+		else {
+			store.seriesVersion = "";
+			store.scheduleCompute();
+		}
+		store.dirty = snap.dirty;
 	}
 }
 
 function toggleAccordion(k: AccordionKey) {
 	if (openAccordion.value === k) {
+		if (flyoutOpen.value) {
+			pauseSidebarAccordionAnim();
+			if (flyoutKey.value === "bead") applyFlyout();
+			else cancelFlyout();
+		}
 		openAccordion.value = null;
-		flyoutOpen.value = false;
-		flyoutKey.value = null;
-		flyDraft = null;
 	} else {
 		openAccordion.value = k;
 	}
 }
 
+function isSameFlyoutTarget(key: ProfileRowKey | "finish", selectTarget?: string): boolean {
+	if (selectTarget === undefined) return true;
+	if (key === "frame") {
+		return (
+			store.selectedPath === "FRAME" ||
+			(store.design.root.type === "split" && store.selectedPath === "F1")
+		);
+	}
+	if (key === "louver" || key === "fan" || key === "grill") {
+		return flyoutKey.value === key;
+	}
+	if (key === "glass" && selectTarget.startsWith("GLASS:")) {
+		if (store.selectedPath === selectTarget) return true;
+		const firstPath = selectTarget.slice("GLASS:".length);
+		const grp = glassGroups.value.find((g) => g.firstPath === firstPath);
+		if (!store.selectedPath && flyoutKey.value === "glass") {
+			return (
+				glassGroups.value.length === 1 ||
+				Boolean(grp && grp.paths.some((p) => glazeTargets.value.includes(p)))
+			);
+		}
+		if (grp) {
+			return grp.paths.some(
+				(p) => store.selectedPath === p || store.selectedPath === `GLASS:${p}`
+			);
+		}
+	}
+	return store.selectedPath === selectTarget;
+}
+
 function openItemFlyout(acc: AccordionKey, key: ProfileRowKey | "finish", selectTarget?: string) {
-	openAccordion.value = acc;
-	if (selectTarget !== undefined) store.select(selectTarget);
-	if (flyoutOpen.value && flyoutKey.value === key && selectTarget === undefined) {
-		flyoutOpen.value = false;
-		flyoutKey.value = null;
-		flyDraft = null;
-		finishDraft.value = null;
+	if (flyoutOpen.value && flyoutKey.value === key && isSameFlyoutTarget(key, selectTarget)) {
+		if (key === "bead") applyFlyout();
+		else cancelFlyout();
 		return;
 	}
-	flyDraft = null;
-	captureFlyDraft();
+	if (flyoutOpen.value && flyDraft && (hasFlyoutChanges.value || hasFinishChanges.value)) {
+		// Only roll back live preview edits made inside this flyout if the design wasn't reset externally.
+		if (store.past.length >= flyDraft.pastLength) {
+			restoreFlyDraftSilently(flyDraft);
+		}
+	}
+	const openingDrawer = !flyoutOpen.value;
+	if (openingDrawer || flyoutKey.value !== key) freezeFlyoutInnerAnim();
+	if (openingDrawer && openAccordion.value !== acc) pauseSidebarAccordionAnim();
+	openAccordion.value = acc;
+	const targetSig = `${key}:${selectTarget ?? ""}`;
+	resetAndCaptureFlyDraft(targetSig);
+	if (key === "glass" && selectTarget?.startsWith("GLASS:")) {
+		const firstPath = selectTarget.slice("GLASS:".length);
+		const grp = glassGroups.value.find((g) => g.firstPath === firstPath);
+		if (grp) glazeTargets.value = [...grp.paths];
+	}
 	if (key === "finish") initFinishDraft();
 	else finishDraft.value = null;
 	flyoutKey.value = key;
 	flyoutOpen.value = true;
+	if (selectTarget !== undefined) store.select(selectTarget);
 }
 
 function applyFlyout() {
 	openProfileDropdown.value = null;
+	if (flyoutOpen.value) onFlyoutLeaveStart();
 	if (finishDraft.value) {
 		const fd = finishDraft.value;
+		const finishDirty = hasFinishChanges.value;
 		finishDraft.value = null;
-		store.apply((d) => ({
-			...d,
-			colorMode: fd.colorMode,
-			finishOutside:
-				fd.colorMode === "dual" ? fd.finishOutside || fd.finish || undefined : undefined,
-		}));
-		if (fd.finish !== store.finish) {
-			store.setFinish(fd.finish);
+		if (finishDirty || store.design.colorMode !== "single") {
+			store.apply((d) => ({
+				...d,
+				colorMode: "single",
+				finishOutside: undefined,
+			}));
+			if (fd.finish !== store.finish) {
+				store.setFinish(fd.finish);
+			}
 		}
 	}
 	flyDraft = null;
+	flyDraftSnap.value = null;
+	lastFlyTargetSig = "";
 	flyoutOpen.value = false;
 	flyoutKey.value = null;
 }
 
 function cancelFlyout() {
 	openProfileDropdown.value = null;
+	const dirty = hasFlyoutChanges.value;
 	finishDraft.value = null;
-	if (flyDraft) {
+	if (flyoutOpen.value) onFlyoutLeaveStart();
+	if (dirty && flyDraft) {
 		const snap = flyDraft;
 		flyDraft = null;
-		store.apply(() => snap.design);
-		if (store.finish !== snap.finish) store.setFinish(snap.finish);
-		if (store.seriesVersion !== snap.seriesVersion) store.setSeriesVersion(snap.seriesVersion);
+		flyDraftSnap.value = null;
+		lastFlyTargetSig = "";
+		restoreFlyDraftSilently(snap);
+	} else {
+		flyDraft = null;
+		flyDraftSnap.value = null;
+		lastFlyTargetSig = "";
 	}
 	flyoutOpen.value = false;
 	flyoutKey.value = null;
 }
 
-function closeFlyout() {
-	applyFlyout();
+function clearBeadCellScope() {
+	if (!store.selectedPath) return;
+	suppressEmptySelectionClose = true;
+	store.select("");
 }
 
 const activeBarsList = computed(() => layoutGeom(store.design).bars);
-const activeFinishLabel = computed(() => {
-	if (colorMode.value === "none") return "No color (Mill)";
-	const f = (props.finishes ?? []).find((x) => x.name === store.finish);
-	return f?.finish_name || store.finish || "Select finish";
-});
-const outsideFinishLabel = computed(() => {
-	if (colorMode.value === "none") return "No color (Mill)";
-	const code = store.design.finishOutside || store.finish;
-	const f = (props.finishes ?? []).find((x) => x.name === code);
-	return f?.finish_name || code || "Select finish";
-});
+function finishMetaFor(code: string | undefined) {
+	return (props.finishes ?? []).find((x) => x.name === code);
+}
+const activeFinishLabel = computed(
+	() => finishMetaFor(store.finish)?.finish_name || store.finish || "Select finish"
+);
+const activeFinishSubtitle = computed(
+	() => finishMetaFor(store.finish)?.finish_type || "Single finish"
+);
+const draftFinishLabel = computed(
+	() => finishMetaFor(draftFinish.value)?.finish_name || draftFinish.value || "No finish"
+);
 
 const glassGroups = computed(() => {
 	const groups: {
@@ -2499,6 +2820,7 @@ const glassGroups = computed(() => {
 		label: string;
 		cellLabels: string[];
 		firstPath: string;
+		paths: string[];
 	}[] = [];
 	glassCells.value.forEach((c, idx) => {
 		const g = c.node.glass || "6CTG";
@@ -2510,61 +2832,72 @@ const glassGroups = computed(() => {
 				label: formatGlassName(g),
 				cellLabels: [],
 				firstPath: c.path,
+				paths: [],
 			};
 			groups.push(grp);
 		}
 		grp.cellLabels.push(`G${idx + 1}`);
+		grp.paths.push(c.path);
 	});
 	return groups;
 });
 
+watch(
+	[sashCells, activeBarsList, glassGroups],
+	([sashes, bars, glasses]) => {
+		if (!sashes.length && openAccordion.value === "sash") openAccordion.value = null;
+		if (!bars.length && openAccordion.value === "div") openAccordion.value = null;
+		if (!glasses.length && openAccordion.value === "glaz") openAccordion.value = null;
+	},
+	{ immediate: true }
+);
+
 watch([() => store.selectedPath, () => store.design.root.type], ([sel]) => {
+	if (suppressSelectionOpen) return;
 	if (!sel) {
-		applyFlyout();
+		if (suppressEmptySelectionClose) {
+			suppressEmptySelectionClose = false;
+			return;
+		}
+		if (flyoutKey.value === "finish") {
+			if (!hasFinishChanges.value) cancelFlyout();
+			else applyFlyout();
+		} else {
+			if (hasFlyoutChanges.value) applyFlyout();
+			else cancelFlyout();
+		}
 		return;
 	}
-	if (sel === "FRAME" || (sel === "F1" && store.design.root.type === "split")) {
-		openAccordion.value = "frame";
-		if (!flyoutOpen.value || flyoutKey.value !== "frame") {
-			flyDraft = null;
-			captureFlyDraft();
-		}
-		flyoutKey.value = "frame";
-		flyoutOpen.value = true;
-	} else if (/^[MT]\d+$/.test(sel)) {
-		openAccordion.value = "div";
-		const bar = activeBarsList.value.find((b) => b.id === sel);
-		const nextKey = bar?.dir === "h" ? "transom" : "mullion";
+	suppressEmptySelectionClose = false;
+	finishDraft.value = null;
+	const syncTargetFlyout = (nextAcc: AccordionKey, nextKey: ProfileRowKey, targetSig: string) => {
 		if (!flyoutOpen.value || flyoutKey.value !== nextKey) {
-			flyDraft = null;
-			captureFlyDraft();
+			freezeFlyoutInnerAnim();
+			if (!flyoutOpen.value && openAccordion.value !== nextAcc) pauseSidebarAccordionAnim();
+			resetAndCaptureFlyDraft(targetSig);
+		} else if (lastFlyTargetSig && lastFlyTargetSig !== targetSig) {
+			if (!hasFlyoutChanges.value) {
+				resetAndCaptureFlyDraft(targetSig);
+			} else {
+				lastFlyTargetSig = targetSig;
+			}
 		}
+		openAccordion.value = nextAcc;
 		flyoutKey.value = nextKey;
 		flyoutOpen.value = true;
+	};
+	if (sel === "FRAME" || (sel === "F1" && store.design.root.type === "split")) {
+		syncTargetFlyout("frame", "frame", "frame:FRAME");
+	} else if (/^[MT]\d+$/.test(sel)) {
+		const bar = activeBarsList.value.find((b) => b.id === sel);
+		const nextKey = bar?.dir === "h" ? "transom" : "mullion";
+		syncTargetFlyout("div", nextKey, `${nextKey}:${sel}`);
 	} else if (sel.startsWith("GLASS:")) {
-		openAccordion.value = "glaz";
-		if (!flyoutOpen.value || flyoutKey.value !== "glass") {
-			flyDraft = null;
-			captureFlyDraft();
-		}
-		flyoutKey.value = "glass";
-		flyoutOpen.value = true;
+		syncTargetFlyout("glaz", "glass", `glass:${sel}`);
 	} else if (sel.startsWith("BEAD:")) {
-		openAccordion.value = "bead";
-		if (!flyoutOpen.value || flyoutKey.value !== "bead") {
-			flyDraft = null;
-			captureFlyDraft();
-		}
-		flyoutKey.value = "bead";
-		flyoutOpen.value = true;
+		syncTargetFlyout("bead", "bead", "bead:");
 	} else if (sel.startsWith("GRILL:")) {
-		openAccordion.value = "addons";
-		if (!flyoutOpen.value || flyoutKey.value !== "grill") {
-			flyDraft = null;
-			captureFlyDraft();
-		}
-		flyoutKey.value = "grill";
-		flyoutOpen.value = true;
+		syncTargetFlyout("addons", "grill", `grill:${sel}`);
 	} else {
 		try {
 			const n = getNode(store.design, sel);
@@ -2580,13 +2913,7 @@ watch([() => store.selectedPath, () => store.design.root.type], ([sel]) => {
 				nextAcc = "addons";
 				nextKey = "fan";
 			}
-			openAccordion.value = nextAcc;
-			if (!flyoutOpen.value || flyoutKey.value !== nextKey) {
-				flyDraft = null;
-				captureFlyDraft();
-			}
-			flyoutKey.value = nextKey;
-			flyoutOpen.value = true;
+			syncTargetFlyout(nextAcc, nextKey, `${nextKey}:${sel}`);
 		} catch {
 			// ignore unknown path
 		}
@@ -2615,7 +2942,7 @@ const flyoutTitle = computed(() => {
 	<div class="flex min-h-0 shrink-0 flex-col md:flex-row">
 		<!-- ─── LEFT ACCORDION RAIL (.left, 310px) ─────────────────── -->
 		<aside
-			class="flex w-full shrink-0 flex-col border-b border-[#dcdfe4] bg-white text-[#2b2f36] md:w-72 md:border-r md:border-b-0 lg:w-[310px]"
+			class="relative z-20 flex w-full shrink-0 flex-col border-b border-[#dcdfe4] bg-white text-[#2b2f36] md:w-72 md:border-r md:border-b-0 lg:w-[310px]"
 			style="font-family: 'Segoe UI', Inter, Arial, sans-serif; box-sizing: border-box"
 		>
 			<div class="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-3">
@@ -2637,140 +2964,152 @@ const flyoutTitle = computed(() => {
 							openAccordion === "basic" ? "−" : "+"
 						}}</span>
 					</button>
-					<div
-						v-show="openAccordion === 'basic'"
-						class="eva-rail-form flex flex-col gap-3 bg-white px-1.5 pt-3 pb-1"
+					<SmoothCollapse
+						:open="openAccordion === 'basic'"
+						:animate="sidebarAccordionAnimate"
 					>
-						<div>
-							<label
-								for="pp-ref"
-								class="eva-field-label flex items-center justify-between"
-							>
-								<span>Design ref. <span class="text-rose-500">*</span></span>
-								<span
-									v-if="refReadonly"
-									class="text-[10.5px] font-normal text-[#94a3b8]"
-									>Locked</span
+						<div class="eva-rail-form flex flex-col gap-3 bg-white px-1.5 pt-3 pb-1">
+							<div>
+								<label
+									for="pp-ref"
+									class="eva-field-label flex items-center justify-between"
 								>
-							</label>
-							<input
-								id="pp-ref"
-								v-model="meta.ref"
-								type="text"
-								placeholder="e.g. W-01"
-								:readonly="refReadonly"
-								class="eva-field-input"
-								:class="refError ? 'eva-field-error' : ''"
-							/>
-							<p v-if="refError" class="mt-1 text-[11px] font-medium text-red-600">
-								{{ refError }}
-							</p>
-						</div>
-						<div>
-							<label for="pp-qty" class="eva-field-label"
-								>Design quantity <span class="text-rose-500">*</span></label
-							>
-							<input
-								id="pp-qty"
-								v-model.number="meta.qty"
-								type="number"
-								min="1"
-								class="eva-field-input font-mono tabular-nums"
-							/>
-						</div>
-						<div>
-							<label for="pp-name" class="eva-field-label">Design name</label>
-							<input
-								id="pp-name"
-								v-model="meta.name"
-								type="text"
-								placeholder="e.g. Living Room Casement"
-								class="eva-field-input"
-							/>
-						</div>
-						<div>
-							<label for="pp-width" class="eva-field-label">Width (mm)</label>
-							<div class="relative">
+									<span>Design ref. <span class="text-rose-500">*</span></span>
+									<span
+										v-if="refReadonly"
+										class="text-[10.5px] font-normal text-[#94a3b8]"
+										>Locked</span
+									>
+								</label>
 								<input
-									id="pp-width"
-									type="number"
-									class="eva-field-input pr-10 font-mono tabular-nums"
-									:value="store.design.width"
-									@change="resize(num($event), store.design.height)"
+									id="pp-ref"
+									v-model="meta.ref"
+									type="text"
+									placeholder="e.g. W-01"
+									:readonly="refReadonly"
+									class="eva-field-input"
+									:class="refError ? 'eva-field-error' : ''"
 								/>
-								<span
-									class="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 font-mono text-[11px] font-medium text-[#94a3b8]"
-									>mm</span
+								<p
+									v-if="refError"
+									class="mt-1 text-[11px] font-medium text-red-600"
 								>
+									{{ refError }}
+								</p>
+							</div>
+							<div>
+								<label for="pp-qty" class="eva-field-label"
+									>Design quantity <span class="text-rose-500">*</span></label
+								>
+								<input
+									id="pp-qty"
+									v-model.number="meta.qty"
+									type="number"
+									min="1"
+									class="eva-field-input font-mono tabular-nums"
+								/>
+							</div>
+							<div>
+								<label for="pp-name" class="eva-field-label">Design name</label>
+								<input
+									id="pp-name"
+									v-model="meta.name"
+									type="text"
+									placeholder="e.g. Living Room Casement"
+									class="eva-field-input"
+								/>
+							</div>
+							<div>
+								<label for="pp-width" class="eva-field-label">Width (mm)</label>
+								<div class="relative">
+									<input
+										id="pp-width"
+										type="number"
+										class="eva-field-input eva-unit-input !pr-11 font-mono tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+										:value="store.design.width"
+										@change="resize(num($event), store.design.height)"
+									/>
+									<span
+										class="pointer-events-none select-none absolute top-1/2 right-3 -translate-y-1/2 font-mono text-[11px] font-medium text-[#94a3b8]"
+										>mm</span
+									>
+								</div>
+							</div>
+							<div>
+								<label for="pp-height" class="eva-field-label">Height (mm)</label>
+								<div class="relative">
+									<input
+										id="pp-height"
+										type="number"
+										class="eva-field-input eva-unit-input !pr-11 font-mono tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+										:value="store.design.height"
+										@change="resize(store.design.width, num($event))"
+									/>
+									<span
+										class="pointer-events-none select-none absolute top-1/2 right-3 -translate-y-1/2 font-mono text-[11px] font-medium text-[#94a3b8]"
+										>mm</span
+									>
+								</div>
+							</div>
+							<div>
+								<label for="pp-floor" class="eva-field-label">Floor number</label>
+								<input
+									id="pp-floor"
+									v-model="meta.floor"
+									type="text"
+									placeholder="e.g. Floor 1"
+									class="eva-field-input"
+								/>
+							</div>
+							<div>
+								<label for="pp-location" class="eva-field-label">Location</label>
+								<input
+									id="pp-location"
+									v-model="meta.location"
+									type="text"
+									placeholder="e.g. Master Bedroom"
+									class="eva-field-input"
+								/>
+							</div>
+							<div>
+								<label for="pp-note" class="eva-field-label">Note</label>
+								<textarea
+									id="pp-note"
+									v-model="meta.note"
+									rows="2"
+									placeholder="Add fabrication or site note..."
+									class="eva-field-textarea"
+								/>
+							</div>
+							<div
+								data-testid="series-version-field"
+								style="
+									display: flex;
+									flex-direction: column;
+									gap: 4px;
+									min-width: 0;
+								"
+							>
+								<span class="eva-field-label !mb-0">System / Series</span>
+								<Select
+									v-if="seriesVersionOptions.length"
+									variant="outline"
+									side="bottom"
+									align="start"
+									:offset="5"
+									class="w-full"
+									:options="seriesVersionOptions"
+									:model-value="store.seriesVersion"
+									@update:model-value="
+										store.setSeriesVersion(String($event ?? ''))
+									"
+								/>
+								<span v-else class="text-xs text-gray-800">{{
+									store.seriesVersion || "None"
+								}}</span>
 							</div>
 						</div>
-						<div>
-							<label for="pp-height" class="eva-field-label">Height (mm)</label>
-							<div class="relative">
-								<input
-									id="pp-height"
-									type="number"
-									class="eva-field-input pr-10 font-mono tabular-nums"
-									:value="store.design.height"
-									@change="resize(store.design.width, num($event))"
-								/>
-								<span
-									class="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 font-mono text-[11px] font-medium text-[#94a3b8]"
-									>mm</span
-								>
-							</div>
-						</div>
-						<div>
-							<label for="pp-floor" class="eva-field-label">Floor number</label>
-							<input
-								id="pp-floor"
-								v-model="meta.floor"
-								type="text"
-								placeholder="e.g. Floor 1"
-								class="eva-field-input"
-							/>
-						</div>
-						<div>
-							<label for="pp-location" class="eva-field-label">Location</label>
-							<input
-								id="pp-location"
-								v-model="meta.location"
-								type="text"
-								placeholder="e.g. Master Bedroom"
-								class="eva-field-input"
-							/>
-						</div>
-						<div>
-							<label for="pp-note" class="eva-field-label">Note</label>
-							<textarea
-								id="pp-note"
-								v-model="meta.note"
-								rows="2"
-								placeholder="Add fabrication or site note..."
-								class="eva-field-textarea"
-							/>
-						</div>
-						<div
-							data-testid="series-version-field"
-							style="display: flex; flex-direction: column; gap: 4px; min-width: 0"
-						>
-							<span class="eva-field-label !mb-0">System / Series</span>
-							<Select
-								v-if="seriesVersionOptions.length"
-								variant="outline"
-								side="bottom"
-								align="start"
-								:offset="5"
-								class="w-full"
-								:options="seriesVersionOptions"
-								:model-value="store.seriesVersion"
-								@update:model-value="store.setSeriesVersion(String($event ?? ''))"
-							/>
-							<span v-else class="text-xs text-gray-800">{{
-								store.seriesVersion || "None"
-							}}</span>
-						</div>
-					</div>
+					</SmoothCollapse>
 				</div>
 
 				<!-- 2. Surface finish -->
@@ -2791,53 +3130,52 @@ const flyoutTitle = computed(() => {
 							openAccordion === "finish" ? "−" : "+"
 						}}</span>
 					</button>
-					<div v-show="openAccordion === 'finish'" class="bg-white px-1.5 pt-3 pb-1">
-						<div class="mb-2 text-[13px] font-semibold text-[#2b2f36]">
-							Custom color
-						</div>
-						<button
-							type="button"
-							data-testid="open-custom-color"
-							class="flex min-h-[58px] w-full items-center gap-3 rounded-[4px] border p-2 text-left transition"
-							:class="
-								flyoutOpen && flyoutKey === 'finish'
-									? 'border-[#1a6fd4] bg-[#f8fbff]'
-									: 'border-[#dcdfe4] bg-white hover:border-[#b6c6dd]'
-							"
-							@click="openItemFlyout('finish', 'finish')"
-						>
-							<span
-								class="size-[42px] shrink-0 rounded-[2px] border border-black/15"
-								:style="{
-									backgroundColor:
-										colorMode === 'none'
-											? '#a8b0ba'
-											: finishColorFor(store.finish),
-								}"
-							/>
-							<div class="min-w-0 flex-1">
-								<div class="truncate text-[13px] font-semibold text-[#2b2f36]">
-									{{ activeFinishLabel }}
-								</div>
-								<div class="text-[11px] text-[#6b7280]">
-									{{
-										colorMode === "dual"
-											? `dual · out: ${outsideFinishLabel}`
-											: colorMode
-									}}
-								</div>
+					<SmoothCollapse
+						:open="openAccordion === 'finish'"
+						:animate="sidebarAccordionAnimate"
+					>
+						<div class="bg-white px-1.5 pt-3 pb-1">
+							<div class="mb-2 text-[13px] font-semibold text-[#2b2f36]">
+								Custom color
 							</div>
-							<span
-								class="flex size-[30px] shrink-0 items-center justify-center rounded-[3px] text-sm font-semibold"
+							<button
+								type="button"
+								data-testid="open-custom-color"
+								class="flex min-h-[58px] w-full items-center gap-3 rounded-[8px] border p-2.5 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition"
 								:class="
 									flyoutOpen && flyoutKey === 'finish'
-										? 'bg-[#e6effb] text-[#1a6fd4]'
-										: 'text-[#444]'
+										? 'border-[#1a6fd4] bg-[#f4f8ff] ring-2 ring-[#1a6fd4]/12'
+										: 'border-[#dfe4eb] bg-white hover:border-[#b6c6dd]'
 								"
-								>&gt;</span
+								@click="openItemFlyout('finish', 'finish')"
 							>
-						</button>
-					</div>
+								<span
+									class="size-10 shrink-0 rounded-[6px] ring-1 ring-inset ring-black/15"
+									:style="{
+										backgroundColor: finishColorFor(store.finish),
+									}"
+								/>
+								<div class="min-w-0 flex-1">
+									<div class="truncate text-[13px] font-semibold text-[#0f172a]">
+										{{ activeFinishLabel }}
+									</div>
+									<div class="truncate text-[11px] text-[#64748b]">
+										{{ activeFinishSubtitle }}
+									</div>
+								</div>
+								<span
+									class="flex size-7 shrink-0 items-center justify-center rounded-[6px] transition-colors"
+									:class="
+										flyoutOpen && flyoutKey === 'finish'
+											? 'bg-[#e6effb] text-[#1a6fd4]'
+											: 'text-[#64748b]'
+									"
+								>
+									<span class="lucide-chevron-right size-4" aria-hidden="true" />
+								</span>
+							</button>
+						</div>
+					</SmoothCollapse>
 				</div>
 
 				<!-- 3. Framing (Shows Exact Selected Frame Profile DXF Thumbnail & Name) -->
@@ -2858,70 +3196,76 @@ const flyoutTitle = computed(() => {
 							openAccordion === "frame" ? "−" : "+"
 						}}</span>
 					</button>
-					<div v-show="openAccordion === 'frame'" class="bg-white px-1.5 pt-3 pb-1">
-						<button
-							type="button"
-							data-testid="open-frame-f1"
-							class="flex min-h-[60px] w-full items-center gap-3 rounded-[4px] border p-2 text-left transition"
-							:class="
-								flyoutOpen && flyoutKey === 'frame'
-									? 'border-[#1a6fd4] bg-[#f8fbff]'
-									: 'border-[#dcdfe4] bg-white hover:border-[#b6c6dd]'
-							"
-							@click="openItemFlyout('frame', 'frame', 'FRAME')"
-						>
-							<div
-								data-testid="left-thumb-frame"
-								class="flex size-[42px] shrink-0 items-center justify-center overflow-hidden rounded-[3px] border border-[#cfd4da] bg-[#f8fafc] p-1 text-[#2d4a7a]"
-							>
-								<svg
-									v-if="framePreview.svg"
-									xmlns="http://www.w3.org/2000/svg"
-									:viewBox="framePreview.viewBox"
-									class="block h-full w-full"
-									preserveAspectRatio="xMidYMid meet"
-								>
-									<g :transform="framePreview.transform || undefined">
-										<path
-											:d="framePreview.svg"
-											fill="#CBD5E1"
-											stroke="#334155"
-											stroke-width="1.5"
-											fill-rule="evenodd"
-											vector-effect="non-scaling-stroke"
-										/>
-									</g>
-								</svg>
-								<span v-else class="lucide-frame size-5" aria-hidden="true" />
-							</div>
-							<div class="min-w-0 flex-1">
-								<div class="truncate text-[12.5px] font-semibold text-[#2b2f36]">
-									F1 ·
-									{{
-										framePreview.code
-											? framePreview.title
-											: store.seriesVersion || "Frame"
-									}}
-								</div>
-								<div class="truncate font-mono text-[10.5px] text-[#6b7280]">
-									{{ framePreview.subtitle || frameConfigLabel }}
-								</div>
-							</div>
-							<span
-								class="flex size-[30px] shrink-0 items-center justify-center rounded-[3px] text-sm font-semibold"
+					<SmoothCollapse
+						:open="openAccordion === 'frame'"
+						:animate="sidebarAccordionAnimate"
+					>
+						<div class="bg-white px-1.5 pt-3 pb-1">
+							<button
+								type="button"
+								data-testid="open-frame-f1"
+								class="flex min-h-[58px] w-full items-center gap-3 rounded-[8px] border p-2.5 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition"
 								:class="
 									flyoutOpen && flyoutKey === 'frame'
-										? 'bg-[#e6effb] text-[#1a6fd4]'
-										: 'text-[#444]'
+										? 'border-[#1a6fd4] bg-[#f4f8ff] ring-2 ring-[#1a6fd4]/12'
+										: 'border-[#dfe4eb] bg-white hover:border-[#b6c6dd]'
 								"
-								>&gt;</span
+								@click="openItemFlyout('frame', 'frame', 'FRAME')"
 							>
-						</button>
-					</div>
+								<div
+									data-testid="left-thumb-frame"
+									class="flex size-10 shrink-0 items-center justify-center overflow-hidden rounded-[6px] border border-[#dfe4eb] bg-[#f8fafc] p-1 text-[#2d4a7a]"
+								>
+									<svg
+										v-if="framePreview.svg"
+										xmlns="http://www.w3.org/2000/svg"
+										:viewBox="framePreview.viewBox"
+										class="block h-full w-full"
+										preserveAspectRatio="xMidYMid meet"
+									>
+										<g :transform="framePreview.transform || undefined">
+											<path
+												:d="framePreview.svg"
+												fill="#CBD5E1"
+												stroke="#334155"
+												stroke-width="1.5"
+												fill-rule="evenodd"
+												vector-effect="non-scaling-stroke"
+											/>
+										</g>
+									</svg>
+									<span v-else class="lucide-frame size-5" aria-hidden="true" />
+								</div>
+								<div class="min-w-0 flex-1">
+									<div class="truncate text-[13px] font-semibold text-[#0f172a]">
+										F1 ·
+										{{
+											framePreview.code
+												? framePreview.title
+												: store.seriesVersion || "Frame"
+										}}
+									</div>
+									<div class="truncate text-[11px] text-[#64748b]">
+										{{ framePreview.subtitle || frameConfigLabel }}
+									</div>
+								</div>
+								<span
+									class="flex size-7 shrink-0 items-center justify-center rounded-[6px] transition-colors"
+									:class="
+										flyoutOpen && flyoutKey === 'frame'
+											? 'bg-[#e6effb] text-[#1a6fd4]'
+											: 'text-[#64748b]'
+									"
+								>
+									<span class="lucide-chevron-right size-4" aria-hidden="true" />
+								</span>
+							</button>
+						</div>
+					</SmoothCollapse>
 				</div>
 
 				<!-- 4. Sash (Shows Exact Selected Sash Profile DXF Thumbnail & Name) -->
-				<div>
+				<div v-if="sashCells.length">
 					<button
 						type="button"
 						data-testid="acc-sash"
@@ -2945,110 +3289,114 @@ const flyoutTitle = computed(() => {
 							openAccordion === "sash" ? "−" : "+"
 						}}</span>
 					</button>
-					<div
-						v-show="openAccordion === 'sash'"
-						class="flex flex-col gap-2 bg-white px-1.5 pt-3 pb-1"
+					<SmoothCollapse
+						:open="openAccordion === 'sash'"
+						:animate="sidebarAccordionAnimate"
 					>
-						<div
-							v-if="!sashCells.length"
-							class="rounded-[4px] border border-dashed border-[#dcdfe4] px-3 py-2.5 text-[12px] text-[#6b7280]"
-						>
-							No openable sashes yet. Drag a design from the canvas palette.
-						</div>
-						<button
-							v-for="cell in sashCells"
-							:key="cell.path"
-							type="button"
-							class="flex min-h-[60px] w-full items-center gap-3 rounded-[4px] border p-2 text-left transition"
-							:class="
-								flyoutOpen &&
-								flyoutKey === 'sash' &&
-								activeSashCell?.path === cell.path
-									? 'border-[#1a6fd4] bg-[#f8fbff]'
-									: 'border-[#dcdfe4] bg-white hover:border-[#b6c6dd]'
-							"
-							@click="openItemFlyout('sash', 'sash', cell.path)"
-						>
-							<div
-								class="flex size-[42px] shrink-0 items-center justify-center overflow-hidden rounded-[3px] border border-[#cfd4da] bg-[#f8fafc] p-1 text-[#2d4a7a]"
-							>
-								<svg
-									v-if="sashPreviewFor(cell).svg"
-									xmlns="http://www.w3.org/2000/svg"
-									:viewBox="sashPreviewFor(cell).viewBox"
-									class="block h-full w-full"
-									preserveAspectRatio="xMidYMid meet"
-								>
-									<g :transform="sashPreviewFor(cell).transform || undefined">
-										<path
-											:d="sashPreviewFor(cell).svg"
-											fill="#CBD5E1"
-											stroke="#334155"
-											stroke-width="1.5"
-											fill-rule="evenodd"
-											vector-effect="non-scaling-stroke"
-										/>
-									</g>
-								</svg>
-								<span
-									v-else
-									class="lucide-panel-left-open size-5"
-									aria-hidden="true"
-								/>
-							</div>
-							<div class="min-w-0 flex-1">
-								<div class="truncate text-[12.5px] font-semibold text-[#2b2f36]">
-									{{ cellLabel(cell.path) }} ·
-									{{
-										sashPreviewFor(cell).code
-											? sashPreviewFor(cell).title
-											: cell.node.type === "sash" &&
-											  cell.node.sashConfig === "door"
-											? "Casement Door Sash"
-											: "Casement Window Sash"
-									}}
-								</div>
-								<div class="truncate font-mono text-[10.5px] text-[#6b7280]">
-									{{
-										sashPreviewFor(cell).subtitle
-											? `${sashPreviewFor(cell).subtitle} · `
-											: ""
-									}}{{
-										cell.node.type === "sash"
-											? cell.node.isSliding
-												? cell.node.slideFixed
-													? "Fixed"
-													: `Slide ${
-															cell.node.slideDir === "left"
-																? "←"
-																: "→"
-													  } · Track ${(cell.node.trackIdx ?? 0) + 1}`
-												: cell.node.sashConfig === "door"
-												? cell.node.activeLeaf === false
-													? "Passive"
-													: "Active"
-												: cell.node.hinge || "left"
-											: ""
-									}}
-								</div>
-							</div>
-							<span
-								class="flex size-[30px] shrink-0 items-center justify-center rounded-[3px] text-sm font-semibold"
+						<div class="flex flex-col gap-2 bg-white px-1.5 pt-3 pb-1">
+							<button
+								v-for="cell in sashCells"
+								:key="cell.path"
+								type="button"
+								:data-testid="`open-sash-${cell.path}`"
+								class="flex min-h-[58px] w-full items-center gap-3 rounded-[8px] border p-2.5 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition"
 								:class="
 									flyoutOpen &&
 									flyoutKey === 'sash' &&
 									activeSashCell?.path === cell.path
-										? 'bg-[#e6effb] text-[#1a6fd4]'
-										: 'text-[#444]'
+										? 'border-[#1a6fd4] bg-[#f4f8ff] ring-2 ring-[#1a6fd4]/12'
+										: 'border-[#dfe4eb] bg-white hover:border-[#b6c6dd]'
 								"
-								>&gt;</span
+								@click="openItemFlyout('sash', 'sash', cell.path)"
 							>
-						</button>
-					</div>
+								<div
+									class="flex size-10 shrink-0 items-center justify-center overflow-hidden rounded-[6px] border border-[#dfe4eb] bg-[#f8fafc] p-1 text-[#2d4a7a]"
+								>
+									<svg
+										v-if="sashPreviewFor(cell).svg"
+										xmlns="http://www.w3.org/2000/svg"
+										:viewBox="sashPreviewFor(cell).viewBox"
+										class="block h-full w-full"
+										preserveAspectRatio="xMidYMid meet"
+									>
+										<g
+											:transform="
+												sashPreviewFor(cell).transform || undefined
+											"
+										>
+											<path
+												:d="sashPreviewFor(cell).svg"
+												fill="#CBD5E1"
+												stroke="#334155"
+												stroke-width="1.5"
+												fill-rule="evenodd"
+												vector-effect="non-scaling-stroke"
+											/>
+										</g>
+									</svg>
+									<span
+										v-else
+										class="lucide-panel-left-open size-5"
+										aria-hidden="true"
+									/>
+								</div>
+								<div class="min-w-0 flex-1">
+									<div class="truncate text-[13px] font-semibold text-[#0f172a]">
+										{{ cellLabel(cell.path) }} ·
+										{{
+											sashPreviewFor(cell).code
+												? sashPreviewFor(cell).title
+												: cell.node.type === "sash" &&
+												  cell.node.sashConfig === "door"
+												? "Casement Door Sash"
+												: "Casement Window Sash"
+										}}
+									</div>
+									<div class="truncate text-[11px] text-[#64748b]">
+										{{
+											sashPreviewFor(cell).subtitle
+												? `${sashPreviewFor(cell).subtitle} · `
+												: ""
+										}}{{
+											cell.node.type === "sash"
+												? cell.node.isSliding
+													? cell.node.slideFixed
+														? "Fixed"
+														: `Slide ${
+																cell.node.slideDir === "left"
+																	? "←"
+																	: "→"
+														  } · Track ${
+																(cell.node.trackIdx ?? 0) + 1
+														  }`
+													: cell.node.sashConfig === "door"
+													? cell.node.activeLeaf === false
+														? "Passive"
+														: "Active"
+													: cell.node.hinge || "left"
+												: ""
+										}}
+									</div>
+								</div>
+								<span
+									class="flex size-7 shrink-0 items-center justify-center rounded-[6px] transition-colors"
+									:class="
+										flyoutOpen &&
+										flyoutKey === 'sash' &&
+										activeSashCell?.path === cell.path
+											? 'bg-[#e6effb] text-[#1a6fd4]'
+											: 'text-[#64748b]'
+									"
+								>
+									<span class="lucide-chevron-right size-4" aria-hidden="true" />
+								</span>
+							</button>
+						</div>
+					</SmoothCollapse>
 				</div>
 
 				<!-- 5. Divider (Shows Exact Selected Mullion / Transom Profile DXF Thumbnail & Name) -->
-				<div>
+				<div v-if="activeBarsList.length">
 					<button
 						type="button"
 						data-testid="acc-div"
@@ -3072,111 +3420,118 @@ const flyoutTitle = computed(() => {
 							openAccordion === "div" ? "−" : "+"
 						}}</span>
 					</button>
-					<div
-						v-show="openAccordion === 'div'"
-						class="flex flex-col gap-2 bg-white px-1.5 pt-3 pb-1"
+					<SmoothCollapse
+						:open="openAccordion === 'div'"
+						:animate="sidebarAccordionAnimate"
 					>
-						<div
-							v-if="!activeBarsList.length"
-							class="rounded-[4px] border border-dashed border-[#dcdfe4] px-3 py-2.5 text-[12px] text-[#6b7280]"
-						>
-							No mullions or transoms yet. Drag a divider onto a cell.
-						</div>
-						<div v-for="b in activeBarsList" :key="b.id" class="space-y-1">
-							<button
-								type="button"
-								class="flex min-h-[60px] w-full items-center gap-3 rounded-[4px] border p-2 text-left transition"
-								:class="
-									flyoutOpen &&
-									(flyoutKey === 'mullion' || flyoutKey === 'transom') &&
-									store.selectedPath === b.id
-										? 'border-[#1a6fd4] bg-[#f8fbff]'
-										: 'border-[#dcdfe4] bg-white hover:border-[#b6c6dd]'
-								"
-								@click="
-									openItemFlyout(
-										'div',
-										b.dir === 'h' ? 'transom' : 'mullion',
-										b.id
-									)
-								"
-							>
-								<div
-									class="flex size-[42px] shrink-0 items-center justify-center overflow-hidden rounded-[3px] border border-[#cfd4da] bg-[#f8fafc] p-1 text-[#2d4a7a]"
-								>
-									<svg
-										v-if="barPreviewFor(b).svg"
-										xmlns="http://www.w3.org/2000/svg"
-										:viewBox="barPreviewFor(b).viewBox"
-										class="block h-full w-full"
-										preserveAspectRatio="xMidYMid meet"
-									>
-										<g :transform="barPreviewFor(b).transform || undefined">
-											<path
-												:d="barPreviewFor(b).svg"
-												fill="#CBD5E1"
-												stroke="#334155"
-												stroke-width="1.5"
-												fill-rule="evenodd"
-												vector-effect="non-scaling-stroke"
-											/>
-										</g>
-									</svg>
-									<span
-										v-else
-										:class="
-											b.dir === 'v' ? 'lucide-columns-2' : 'lucide-rows-2'
-										"
-										class="size-5"
-										aria-hidden="true"
-									/>
-								</div>
-								<div class="min-w-0 flex-1">
-									<div
-										class="truncate text-[12.5px] font-semibold text-[#2b2f36]"
-									>
-										{{ b.id }} ·
-										{{
-											barPreviewFor(b).code
-												? barPreviewFor(b).title
-												: b.dir === "v"
-												? "Mullion"
-												: "Transom"
-										}}
-									</div>
-									<div class="truncate font-mono text-[10.5px] text-[#6b7280]">
-										{{
-											barPreviewFor(b).subtitle
-												? `${barPreviewFor(b).subtitle} · `
-												: ""
-										}}@ {{ Math.round(b.dir === "v" ? b.x : b.y) }} mm
-									</div>
-								</div>
-								<span
-									class="flex size-[30px] shrink-0 items-center justify-center rounded-[3px] text-sm font-semibold"
+						<div class="flex flex-col gap-2 bg-white px-1.5 pt-3 pb-1">
+							<div v-for="b in activeBarsList" :key="b.id" class="space-y-1">
+								<button
+									type="button"
+									:data-testid="`open-div-${b.id}`"
+									class="flex min-h-[58px] w-full items-center gap-3 rounded-[8px] border p-2.5 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition"
 									:class="
 										flyoutOpen &&
 										(flyoutKey === 'mullion' || flyoutKey === 'transom') &&
 										store.selectedPath === b.id
-											? 'bg-[#e6effb] text-[#1a6fd4]'
-											: 'text-[#444]'
+											? 'border-[#1a6fd4] bg-[#f4f8ff] ring-2 ring-[#1a6fd4]/12'
+											: 'border-[#dfe4eb] bg-white hover:border-[#b6c6dd]'
 									"
-									>&gt;</span
+									@click="
+										openItemFlyout(
+											'div',
+											b.dir === 'h' ? 'transom' : 'mullion',
+											b.id
+										)
+									"
 								>
-							</button>
-							<button
-								type="button"
-								class="ml-auto block text-[11px] font-medium text-[#1a6fd4] hover:underline"
-								@click="onRemoveSplitPath(b.splitPath)"
-							>
-								Remove {{ b.id }}
-							</button>
+									<div
+										class="flex size-10 shrink-0 items-center justify-center overflow-hidden rounded-[6px] border border-[#dfe4eb] bg-[#f8fafc] p-1 text-[#2d4a7a]"
+									>
+										<svg
+											v-if="barPreviewFor(b).svg"
+											xmlns="http://www.w3.org/2000/svg"
+											:viewBox="barPreviewFor(b).viewBox"
+											class="block h-full w-full"
+											preserveAspectRatio="xMidYMid meet"
+										>
+											<g
+												:transform="
+													barPreviewFor(b).transform || undefined
+												"
+											>
+												<path
+													:d="barPreviewFor(b).svg"
+													fill="#CBD5E1"
+													stroke="#334155"
+													stroke-width="1.5"
+													fill-rule="evenodd"
+													vector-effect="non-scaling-stroke"
+												/>
+											</g>
+										</svg>
+										<span
+											v-else
+											:class="
+												b.dir === 'v'
+													? 'lucide-columns-2'
+													: 'lucide-rows-2'
+											"
+											class="size-5"
+											aria-hidden="true"
+										/>
+									</div>
+									<div class="min-w-0 flex-1">
+										<div
+											class="truncate text-[13px] font-semibold text-[#0f172a]"
+										>
+											{{ b.id }} ·
+											{{
+												barPreviewFor(b).code
+													? barPreviewFor(b).title
+													: b.dir === "v"
+													? "Mullion"
+													: "Transom"
+											}}
+										</div>
+										<div class="truncate text-[11px] text-[#64748b]">
+											{{
+												barPreviewFor(b).subtitle
+													? `${barPreviewFor(b).subtitle} · `
+													: ""
+											}}@ {{ Math.round(b.dir === "v" ? b.x : b.y) }} mm
+										</div>
+									</div>
+									<span
+										class="flex size-7 shrink-0 items-center justify-center rounded-[6px] transition-colors"
+										:class="
+											flyoutOpen &&
+											(flyoutKey === 'mullion' || flyoutKey === 'transom') &&
+											store.selectedPath === b.id
+												? 'bg-[#e6effb] text-[#1a6fd4]'
+												: 'text-[#64748b]'
+										"
+									>
+										<span
+											class="lucide-chevron-right size-4"
+											aria-hidden="true"
+										/>
+									</span>
+								</button>
+								<button
+									type="button"
+									class="ml-auto block rounded-[5px] px-1.5 py-0.5 text-[11px] font-medium text-[#64748b] transition-colors hover:bg-[#fee2e2]/70 hover:text-[#dc2626]"
+									@click="onRemoveSplitPath(b.splitPath)"
+								>
+									Remove {{ b.id }}
+								</button>
+							</div>
 						</div>
-					</div>
+					</SmoothCollapse>
 				</div>
 
 				<!-- 6. Glazing Item -->
-				<div>
+				<div v-if="glassGroups.length">
 					<button
 						type="button"
 						data-testid="acc-glaz"
@@ -3193,42 +3548,58 @@ const flyoutTitle = computed(() => {
 							openAccordion === "glaz" ? "−" : "+"
 						}}</span>
 					</button>
-					<div
-						v-show="openAccordion === 'glaz'"
-						class="flex flex-col gap-2 bg-white px-1.5 pt-3 pb-1"
+					<SmoothCollapse
+						:open="openAccordion === 'glaz'"
+						:animate="sidebarAccordionAnimate"
 					>
-						<div
-							v-for="grp in glassGroups"
-							:key="grp.key"
-							class="flex min-h-[58px] items-center gap-3 rounded-[4px] border border-[#dcdfe4] bg-white p-2"
-						>
-							<div
-								class="flex size-[42px] shrink-0 items-center justify-center rounded-[3px] border border-[#2d4a7a] bg-[#e6f5fb] text-[#2d4a7a]"
+						<div class="flex flex-col gap-2 bg-white px-1.5 pt-3 pb-1">
+							<button
+								v-for="grp in glassGroups"
+								:key="grp.key"
+								type="button"
+								data-testid="open-glazing-card"
+								class="flex min-h-[58px] w-full items-center gap-3 rounded-[8px] border p-2.5 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition"
+								:class="
+									flyoutOpen &&
+									flyoutKey === 'glass' &&
+									(!effectiveCellPath ||
+										grp.paths.includes(effectiveCellPath) ||
+										glassGroups.length === 1)
+										? 'border-[#1a6fd4] bg-[#f4f8ff] ring-2 ring-[#1a6fd4]/12'
+										: 'border-[#dfe4eb] bg-white hover:border-[#b6c6dd]'
+								"
+								@click="openItemFlyout('glaz', 'glass', `GLASS:${grp.firstPath}`)"
 							>
-								<span class="lucide-square size-5" aria-hidden="true" />
-							</div>
-							<div class="min-w-0 flex-1">
-								<div class="truncate text-[12.5px] font-semibold text-[#2b2f36]">
-									{{ grp.label }}
+								<div
+									class="flex size-10 shrink-0 items-center justify-center rounded-[6px] border border-[#bae6fd] bg-[#e6f5fb] text-[#1a6fd4]"
+								>
+									<span class="lucide-square size-5" aria-hidden="true" />
 								</div>
-								<div class="mt-1 flex flex-wrap gap-1">
-									<span
-										v-for="lbl in grp.cellLabels"
-										:key="lbl"
-										class="rounded-[3px] border border-[#777] px-1.5 text-[11px] font-medium text-[#2b2f36]"
-										>{{ lbl }}</span
-									>
+								<div class="min-w-0 flex-1">
+									<div class="truncate text-[13px] font-semibold text-[#0f172a]">
+										{{ grp.label }}
+									</div>
+									<div class="truncate text-[11px] text-[#64748b]">
+										{{ grp.cellLabels.join(" · ") }}
+									</div>
 								</div>
-							</div>
+								<span
+									class="flex size-7 shrink-0 items-center justify-center rounded-[6px] transition-colors"
+									:class="
+										flyoutOpen &&
+										flyoutKey === 'glass' &&
+										(!effectiveCellPath ||
+											grp.paths.includes(effectiveCellPath) ||
+											glassGroups.length === 1)
+											? 'bg-[#e6effb] text-[#1a6fd4]'
+											: 'text-[#64748b]'
+									"
+								>
+									<span class="lucide-chevron-right size-4" aria-hidden="true" />
+								</span>
+							</button>
 						</div>
-						<button
-							type="button"
-							class="ml-auto rounded-[3px] bg-[#e3e5e8] px-3.5 py-2 text-[13px] font-medium text-[#2b2f36] hover:bg-[#d8dbe0]"
-							@click="openItemFlyout('glaz', 'glass', glassGroups[0]?.firstPath)"
-						>
-							Change Glazing/mesh
-						</button>
-					</div>
+					</SmoothCollapse>
 				</div>
 
 				<!-- 7. Bead (Shows Exact Selected Bead Profile DXF Thumbnail & Name) -->
@@ -3249,63 +3620,74 @@ const flyoutTitle = computed(() => {
 							openAccordion === "bead" ? "−" : "+"
 						}}</span>
 					</button>
-					<div v-show="openAccordion === 'bead'" class="bg-white px-1.5 pt-3 pb-1">
-						<button
-							type="button"
-							class="flex min-h-[60px] w-full items-center gap-3 rounded-[4px] border p-2 text-left transition"
-							:class="
-								flyoutOpen && flyoutKey === 'bead'
-									? 'border-[#1a6fd4] bg-[#f8fbff]'
-									: 'border-[#dcdfe4] bg-white hover:border-[#b6c6dd]'
-							"
-							@click="openItemFlyout('bead', 'bead')"
-						>
-							<div
-								class="flex size-[42px] shrink-0 items-center justify-center overflow-hidden rounded-[3px] border border-[#cfd4da] bg-[#f8fafc] p-1 text-[#2d4a7a]"
-							>
-								<svg
-									v-if="beadPreview.svg"
-									xmlns="http://www.w3.org/2000/svg"
-									:viewBox="beadPreview.viewBox"
-									class="block h-full w-full"
-									preserveAspectRatio="xMidYMid meet"
-								>
-									<g :transform="beadPreview.transform || undefined">
-										<path
-											:d="beadPreview.svg"
-											fill="#CBD5E1"
-											stroke="#334155"
-											stroke-width="1.5"
-											fill-rule="evenodd"
-											vector-effect="non-scaling-stroke"
-										/>
-									</g>
-								</svg>
-								<span v-else class="lucide-box-select size-5" aria-hidden="true" />
-							</div>
-							<div class="min-w-0 flex-1">
-								<div class="truncate text-[12.5px] font-semibold text-[#2b2f36]">
-									{{
-										beadPreview.code
-											? beadPreview.title
-											: "Glazing Bead & Gasket"
-									}}
-								</div>
-								<div class="truncate font-mono text-[10.5px] text-[#6b7280]">
-									{{ beadPreview.subtitle || "Series rule default" }}
-								</div>
-							</div>
-							<span
-								class="flex size-[30px] shrink-0 items-center justify-center rounded-[3px] text-sm font-semibold"
+					<SmoothCollapse
+						:open="openAccordion === 'bead'"
+						:animate="sidebarAccordionAnimate"
+					>
+						<div class="bg-white px-1.5 pt-3 pb-1">
+							<button
+								type="button"
+								data-testid="open-bead-card"
+								class="flex min-h-[58px] w-full items-center gap-3 rounded-[8px] border p-2.5 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition"
 								:class="
 									flyoutOpen && flyoutKey === 'bead'
-										? 'bg-[#e6effb] text-[#1a6fd4]'
-										: 'text-[#444]'
+										? 'border-[#1a6fd4] bg-[#f4f8ff] ring-2 ring-[#1a6fd4]/12'
+										: 'border-[#dfe4eb] bg-white hover:border-[#b6c6dd]'
 								"
-								>&gt;</span
+								@click="openItemFlyout('bead', 'bead')"
 							>
-						</button>
-					</div>
+								<div
+									class="flex size-10 shrink-0 items-center justify-center overflow-hidden rounded-[6px] border border-[#dfe4eb] bg-[#f8fafc] p-1 text-[#2d4a7a]"
+								>
+									<svg
+										v-if="beadPreview.svg"
+										xmlns="http://www.w3.org/2000/svg"
+										:viewBox="beadPreview.viewBox"
+										class="block h-full w-full"
+										preserveAspectRatio="xMidYMid meet"
+									>
+										<g :transform="beadPreview.transform || undefined">
+											<path
+												:d="beadPreview.svg"
+												fill="#CBD5E1"
+												stroke="#334155"
+												stroke-width="1.5"
+												fill-rule="evenodd"
+												vector-effect="non-scaling-stroke"
+											/>
+										</g>
+									</svg>
+									<span
+										v-else
+										class="lucide-box-select size-5"
+										aria-hidden="true"
+									/>
+								</div>
+								<div class="min-w-0 flex-1">
+									<div class="truncate text-[13px] font-semibold text-[#0f172a]">
+										{{
+											beadPreview.code
+												? beadPreview.title
+												: "Glazing Bead & Gasket"
+										}}
+									</div>
+									<div class="truncate text-[11px] text-[#64748b]">
+										{{ beadPreview.subtitle || "Series rule default" }}
+									</div>
+								</div>
+								<span
+									class="flex size-7 shrink-0 items-center justify-center rounded-[6px] transition-colors"
+									:class="
+										flyoutOpen && flyoutKey === 'bead'
+											? 'bg-[#e6effb] text-[#1a6fd4]'
+											: 'text-[#64748b]'
+									"
+								>
+									<span class="lucide-chevron-right size-4" aria-hidden="true" />
+								</span>
+							</button>
+						</div>
+					</SmoothCollapse>
 				</div>
 
 				<!-- 8. Add-ons (Louver / Exhaust Fan / Grill) -->
@@ -3326,67 +3708,127 @@ const flyoutTitle = computed(() => {
 							openAccordion === "addons" ? "−" : "+"
 						}}</span>
 					</button>
-					<div
-						v-show="openAccordion === 'addons'"
-						class="flex flex-col gap-2 bg-white px-1.5 pt-3 pb-1"
+					<SmoothCollapse
+						:open="openAccordion === 'addons'"
+						:animate="sidebarAccordionAnimate"
 					>
-						<button
-							v-if="louverCells.length"
-							type="button"
-							class="flex w-full items-center justify-between rounded-[4px] border border-[#dcdfe4] p-2.5 text-left text-[13px] font-semibold hover:border-[#b6c6dd]"
-							@click="openItemFlyout('addons', 'louver', louverCells[0].path)"
-						>
-							<span>Louver ({{ louverCells.length }})</span>
-							<span>&gt;</span>
-						</button>
-						<button
-							v-if="fanCells.length"
-							type="button"
-							class="flex w-full items-center justify-between rounded-[4px] border border-[#dcdfe4] p-2.5 text-left text-[13px] font-semibold hover:border-[#b6c6dd]"
-							@click="openItemFlyout('addons', 'fan', fanCells[0].path)"
-						>
-							<span>Exhaust Fan Cut ({{ fanCells.length }})</span>
-							<span>&gt;</span>
-						</button>
-						<button
-							v-if="grillCells.length"
-							type="button"
-							class="flex w-full items-center justify-between rounded-[4px] border border-[#dcdfe4] p-2.5 text-left text-[13px] font-semibold hover:border-[#b6c6dd]"
-							@click="
-								openItemFlyout('addons', 'grill', `GRILL:${grillCells[0].path}`)
-							"
-						>
-							<span>Grill ({{ grillCells.length }})</span>
-							<span>&gt;</span>
-						</button>
-					</div>
-				</div>
-
-				<!-- Engineering Issues -->
-				<div
-					v-for="(issue, idx) in activeIssues"
-					:key="idx"
-					class="rounded-[4px] border p-2.5 text-xs"
-					:class="
-						issue.severity === 'error'
-							? 'border-red-200 bg-red-50/80 text-red-900'
-							: 'border-amber-200 bg-amber-50/80 text-amber-900'
-					"
-				>
-					<div class="font-semibold">
-						{{
-							issue.severity === "error"
-								? "Engineering Error"
-								: "Engineering Warning"
-						}}
-						<span v-if="issue.panel" class="font-mono text-[11px] opacity-75"
-							>· {{ issue.panel }}</span
-						>
-					</div>
-					<p class="mt-1 leading-relaxed opacity-90">
-						{{ issue.message }}
-						<template v-if="issue.hint"> — {{ issue.hint }}</template>
-					</p>
+						<div class="flex flex-col gap-2 bg-white px-1.5 pt-3 pb-1">
+							<button
+								v-if="louverCells.length"
+								type="button"
+								class="flex min-h-[58px] w-full items-center gap-3 rounded-[8px] border p-2.5 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition"
+								:class="
+									flyoutOpen && flyoutKey === 'louver'
+										? 'border-[#1a6fd4] bg-[#f4f8ff] ring-2 ring-[#1a6fd4]/12'
+										: 'border-[#dfe4eb] bg-white hover:border-[#b6c6dd]'
+								"
+								@click="openItemFlyout('addons', 'louver', louverCells[0].path)"
+							>
+								<div
+									class="flex size-10 shrink-0 items-center justify-center rounded-[6px] border border-[#dfe4eb] bg-[#f8fafc] text-[#2d4a7a]"
+								>
+									<span class="lucide-align-justify size-5" aria-hidden="true" />
+								</div>
+								<div class="min-w-0 flex-1">
+									<div class="truncate text-[13px] font-semibold text-[#0f172a]">
+										Louver
+									</div>
+									<div class="truncate text-[11px] text-[#64748b]">
+										{{ louverCells.length }}
+										{{ louverCells.length === 1 ? "panel" : "panels" }}
+									</div>
+								</div>
+								<span
+									class="flex size-7 shrink-0 items-center justify-center rounded-[6px] transition-colors"
+									:class="
+										flyoutOpen && flyoutKey === 'louver'
+											? 'bg-[#e6effb] text-[#1a6fd4]'
+											: 'text-[#64748b]'
+									"
+								>
+									<span class="lucide-chevron-right size-4" aria-hidden="true" />
+								</span>
+							</button>
+							<button
+								v-if="fanCells.length"
+								type="button"
+								class="flex min-h-[58px] w-full items-center gap-3 rounded-[8px] border p-2.5 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition"
+								:class="
+									flyoutOpen && flyoutKey === 'fan'
+										? 'border-[#1a6fd4] bg-[#f4f8ff] ring-2 ring-[#1a6fd4]/12'
+										: 'border-[#dfe4eb] bg-white hover:border-[#b6c6dd]'
+								"
+								@click="openItemFlyout('addons', 'fan', fanCells[0].path)"
+							>
+								<div
+									class="flex size-10 shrink-0 items-center justify-center rounded-[6px] border border-[#dfe4eb] bg-[#f8fafc] text-[#2d4a7a]"
+								>
+									<span class="lucide-fan size-5" aria-hidden="true" />
+								</div>
+								<div class="min-w-0 flex-1">
+									<div class="truncate text-[13px] font-semibold text-[#0f172a]">
+										Exhaust Fan Cut
+									</div>
+									<div class="truncate text-[11px] text-[#64748b]">
+										{{ fanCells.length }}
+										{{ fanCells.length === 1 ? "cutout" : "cutouts" }}
+									</div>
+								</div>
+								<span
+									class="flex size-7 shrink-0 items-center justify-center rounded-[6px] transition-colors"
+									:class="
+										flyoutOpen && flyoutKey === 'fan'
+											? 'bg-[#e6effb] text-[#1a6fd4]'
+											: 'text-[#64748b]'
+									"
+								>
+									<span class="lucide-chevron-right size-4" aria-hidden="true" />
+								</span>
+							</button>
+							<button
+								v-if="grillCells.length"
+								type="button"
+								class="flex min-h-[58px] w-full items-center gap-3 rounded-[8px] border p-2.5 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition"
+								:class="
+									flyoutOpen && flyoutKey === 'grill'
+										? 'border-[#1a6fd4] bg-[#f4f8ff] ring-2 ring-[#1a6fd4]/12'
+										: 'border-[#dfe4eb] bg-white hover:border-[#b6c6dd]'
+								"
+								@click="
+									openItemFlyout(
+										'addons',
+										'grill',
+										`GRILL:${grillCells[0].path}`
+									)
+								"
+							>
+								<div
+									class="flex size-10 shrink-0 items-center justify-center rounded-[6px] border border-[#dfe4eb] bg-[#f8fafc] text-[#2d4a7a]"
+								>
+									<span class="lucide-grid-3x3 size-5" aria-hidden="true" />
+								</div>
+								<div class="min-w-0 flex-1">
+									<div class="truncate text-[13px] font-semibold text-[#0f172a]">
+										Grill
+									</div>
+									<div class="truncate text-[11px] text-[#64748b]">
+										{{ grillCells.length }}
+										{{ grillCells.length === 1 ? "panel" : "panels" }}
+									</div>
+								</div>
+								<span
+									class="flex size-7 shrink-0 items-center justify-center rounded-[6px] transition-colors"
+									:class="
+										flyoutOpen && flyoutKey === 'grill'
+											? 'bg-[#e6effb] text-[#1a6fd4]'
+											: 'text-[#64748b]'
+									"
+								>
+									<span class="lucide-chevron-right size-4" aria-hidden="true" />
+								</span>
+							</button>
+						</div>
+					</SmoothCollapse>
 				</div>
 
 				<p
@@ -3400,673 +3842,503 @@ const flyoutTitle = computed(() => {
 		</aside>
 
 		<!-- ─── DOCKED SECONDARY FLYOUT: CUSTOM COLOR (.fly, 320px) ── -->
-		<section
-			v-show="flyoutOpen && flyoutKey === 'finish'"
-			data-testid="eva-finish-flyout"
-			class="flex min-h-0 w-full shrink-0 flex-col border-b border-[#dcdfe4] bg-white shadow-[2px_0_8px_rgba(0,0,0,0.06)] md:w-[320px] md:border-r md:border-b-0"
-			style="font-family: 'Segoe UI', Inter, Arial, sans-serif"
+		<Transition
+			name="eva-fly"
+			@before-enter="freezeFlyoutInnerAnim()"
+			@after-enter="onFlyoutAfterEnter"
+			@before-leave="onFlyoutLeaveStart"
 		>
-			<div
-				class="flex h-[48px] shrink-0 items-center justify-between border-b border-[#edf0f4] px-3.5"
+			<section
+				v-show="flyoutOpen && flyoutKey === 'finish'"
+				data-testid="eva-finish-flyout"
+				class="eva-fly-drawer relative z-10 flex min-h-0 w-full shrink-0 flex-col overflow-hidden border-b border-[#dcdfe4] bg-white shadow-[2px_0_8px_rgba(0,0,0,0.06)] md:w-[320px] md:items-end md:border-r md:border-b-0"
+				style="font-family: 'Segoe UI', Inter, Arial, sans-serif"
 			>
-				<span class="text-[14.5px] font-semibold text-[#0f172a]">Custom color</span>
-				<button
-					type="button"
-					aria-label="Close finish drawer"
-					class="flex size-7 items-center justify-center rounded-[6px] text-[#64748b] transition-colors hover:bg-[#f1f5f9] hover:text-[#0f172a]"
-					@click="cancelFlyout"
-				>
-					<span class="lucide-x size-4" aria-hidden="true" />
-				</button>
-			</div>
-			<div
-				data-testid="design-finish-field"
-				class="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3.5"
-			>
-				<!-- Search + A-Z sort -->
-				<div class="flex items-center gap-2">
+				<div class="eva-fly-inner flex min-h-0 w-full flex-1 flex-col md:w-[320px]">
 					<div
-						class="flex h-[36px] flex-1 items-center gap-1.5 rounded-[7px] border border-[#d5dbe3] bg-white px-2.5 text-[#64748b] shadow-[0_1px_2px_rgba(15,23,42,0.04)] transition-colors focus-within:border-[#1a6fd4] focus-within:ring-[3px] focus-within:ring-[#1a6fd4]/12"
+						class="flex h-[48px] shrink-0 items-center justify-between border-b border-[#edf0f4] px-3.5"
 					>
-						<span class="lucide-search size-3.5 shrink-0" aria-hidden="true" />
-						<input
-							v-model="colorSearch"
-							type="text"
-							placeholder="Search finish..."
-							class="w-full border-0 bg-transparent text-[13px] text-[#0f172a] outline-none placeholder:text-[#94a3b8]"
-						/>
-					</div>
-					<button
-						type="button"
-						class="flex h-[36px] shrink-0 items-center gap-1 rounded-[7px] border border-[#d5dbe3] bg-white px-2.5 text-[12px] font-medium text-[#334155] shadow-[0_1px_2px_rgba(15,23,42,0.04)] transition hover:border-[#9aa5b4] hover:bg-[#f8fafc]"
-						@click="colorSortAsc = !colorSortAsc"
-					>
-						<span>{{ colorSortAsc ? "A–Z" : "Z–A" }}</span>
-					</button>
-				</div>
-
-				<!-- Color mode radios (exact Eva prototype — staged in finishDraft until Apply) -->
-				<div class="space-y-1.5">
-					<div class="text-[12px] font-semibold text-[#2b2f36]">Color mode</div>
-					<div class="flex items-center gap-3.5 text-[12.5px] text-[#2b2f36]">
-						<label class="flex cursor-pointer items-center gap-1.5">
-							<input
-								type="radio"
-								name="eva-color-mode"
-								value="none"
-								:checked="draftColorMode === 'none'"
-								class="accent-[#1a6fd4]"
-								@change="setDraftColorMode('none')"
-							/>
-							<span>No color</span>
-						</label>
-						<label class="flex cursor-pointer items-center gap-1.5">
-							<input
-								type="radio"
-								name="eva-color-mode"
-								value="single"
-								:checked="draftColorMode === 'single'"
-								class="accent-[#1a6fd4]"
-								@change="setDraftColorMode('single')"
-							/>
-							<span>Single color</span>
-						</label>
-						<label class="flex cursor-pointer items-center gap-1.5">
-							<input
-								type="radio"
-								name="eva-color-mode"
-								value="dual"
-								:checked="draftColorMode === 'dual'"
-								class="accent-[#1a6fd4]"
-								@change="setDraftColorMode('dual')"
-							/>
-							<span>Dual color</span>
-						</label>
-					</div>
-				</div>
-
-				<!-- Dual color Inside / Outside target toggle -->
-				<div
-					v-if="draftColorMode === 'dual'"
-					class="grid grid-cols-2 gap-1.5 rounded-[4px] bg-[#f0f1f3] p-1 text-[12px]"
-				>
-					<button
-						type="button"
-						class="flex items-center justify-center gap-2 rounded-[3px] py-1.5 font-semibold transition"
-						:class="
-							colorDualTarget === 'in'
-								? 'bg-white text-[#1a6fd4] shadow-xs'
-								: 'text-[#555]'
-						"
-						@click="colorDualTarget = 'in'"
-					>
-						<span
-							class="size-3.5 rounded-[2px] border border-black/20"
-							:style="{ backgroundColor: finishColorFor(draftFinish) }"
-						/>
-						<span>Inside</span>
-					</button>
-					<button
-						type="button"
-						class="flex items-center justify-center gap-2 rounded-[3px] py-1.5 font-semibold transition"
-						:class="
-							colorDualTarget === 'out'
-								? 'bg-white text-[#1a6fd4] shadow-xs'
-								: 'text-[#555]'
-						"
-						@click="colorDualTarget = 'out'"
-					>
-						<span
-							class="size-3.5 rounded-[2px] border border-black/20"
-							:style="{
-								backgroundColor: finishColorFor(draftFinishOutside || draftFinish),
-							}"
-						/>
-						<span>Outside</span>
-					</button>
-				</div>
-
-				<div
-					v-if="draftColorMode === 'none'"
-					class="rounded-[4px] border border-[#dcdfe4] bg-[#f7f8fa] px-3 py-2.5 text-[12px] text-[#555]"
-				>
-					Mill finish (uncoated aluminium). Pick any swatch below to switch to coated
-					finish.
-				</div>
-
-				<!-- Collapsible Finish Categories + 3-Column Swatch Grid (backed by Frappe Profile Finish) -->
-				<div v-for="grp in groupedFinishes" :key="grp.name" class="space-y-2">
-					<button
-						type="button"
-						class="flex h-[38px] w-full items-center justify-between rounded-[4px] px-3 text-left text-[13px] font-semibold transition"
-						:class="
-							openFinishGroup === grp.name
-								? 'bg-[#e6effb] text-[#1a6fd4]'
-								: 'bg-[#f0f1f3] text-[#2b2f36] hover:bg-[#e7e9ed]'
-						"
-						@click="toggleFinishGroup(grp.name)"
-					>
-						<span>{{ grp.name }}</span>
-						<span class="text-xs">{{ openFinishGroup === grp.name ? "∧" : "∨" }}</span>
-					</button>
-					<div
-						v-show="openFinishGroup === grp.name"
-						class="grid grid-cols-3 gap-x-2.5 gap-y-3 px-0.5 pt-1"
-					>
-						<button
-							v-for="f in grp.items"
-							:key="f.name"
-							type="button"
-							data-testid="finish-swatch-tile"
-							class="flex flex-col items-center gap-1 rounded-[4px] p-1 text-center transition hover:bg-[#f5f8fc]"
-							:class="
-								isSwatchActive(f.name) ? 'ring-2 ring-[#1a6fd4] bg-[#f0f6ff]' : ''
-							"
-							@click="pickFinishSwatch(f.name)"
+						<span class="text-[14.5px] font-semibold text-[#0f172a]"
+							>Custom color</span
 						>
-							<span
-								class="block aspect-square w-full rounded-[2px] border border-black/15"
-								:style="{ backgroundColor: f.color || '#8A8F98' }"
-							/>
-							<span
-								class="line-clamp-3 w-full text-[10px] leading-tight text-[#374151]"
-							>
-								{{ f.finish_name || f.name }}
-							</span>
+						<button
+							type="button"
+							aria-label="Close finish drawer"
+							class="flex size-7 items-center justify-center rounded-[6px] text-[#64748b] transition-colors hover:bg-[#f1f5f9] hover:text-[#0f172a]"
+							@click="cancelFlyout"
+						>
+							<span class="lucide-x size-4" aria-hidden="true" />
 						</button>
 					</div>
-				</div>
-
-				<div
-					v-if="!groupedFinishes.length"
-					class="rounded-[4px] border border-dashed border-[#dcdfe4] px-3 py-4 text-center text-xs text-gray-500"
-				>
-					No finishes found in Profile Finish master.
-				</div>
-			</div>
-			<div
-				class="flex h-[54px] shrink-0 items-center justify-end gap-2.5 border-t border-[#edf0f4] px-3.5"
-			>
-				<button
-					type="button"
-					class="h-[34px] rounded-[7px] px-3.5 text-[13px] font-medium text-[#475569] transition-colors hover:bg-[#f1f5f9] hover:text-[#0f172a]"
-					@click="cancelFlyout"
-				>
-					Cancel
-				</button>
-				<button
-					type="button"
-					class="h-[34px] rounded-[7px] bg-[#1a6fd4] px-4 text-[13px] font-semibold text-white shadow-xs transition-colors hover:bg-[#155db3]"
-					@click="applyFlyout"
-				>
-					Apply
-				</button>
-			</div>
-		</section>
-
-		<!-- ─── DOCKED SECONDARY FLYOUT: FRAME / SASH / DIVIDER / GLAZING / BEAD (.fly, 320px) ── -->
-		<section
-			v-show="flyoutOpen && flyoutKey !== 'finish'"
-			data-testid="series-profiles-card"
-			class="flex min-h-0 w-full shrink-0 flex-col border-b border-[#dcdfe4] bg-white shadow-[2px_0_8px_rgba(0,0,0,0.06)] md:w-[320px] md:border-r md:border-b-0"
-			style="font-family: 'Segoe UI', Inter, Arial, sans-serif"
-		>
-			<div
-				class="flex h-[48px] shrink-0 items-center justify-between border-b border-[#edf0f4] px-3.5"
-			>
-				<span class="text-[14.5px] font-semibold text-[#0f172a]">{{ flyoutTitle }}</span>
-				<button
-					type="button"
-					aria-label="Close property drawer"
-					class="flex size-7 items-center justify-center rounded-[6px] text-[#64748b] transition-colors hover:bg-[#f1f5f9] hover:text-[#0f172a]"
-					@click="cancelFlyout"
-				>
-					<span class="lucide-x size-4" aria-hidden="true" />
-				</button>
-			</div>
-
-			<div
-				data-testid="eva-secondary-flyout"
-				class="eva-fly-body flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3.5"
-			>
-				<template v-for="row in seriesProfileRows" :key="row.key">
-					<div v-show="flyoutKey === row.key" class="flex flex-col gap-3">
-						<!-- Frame F1 Exact Prototype Top Controls (Brand, System, Frame configuration, Mode info) -->
-						<template v-if="row.key === 'frame'">
-							<div>
-								<label class="eva-field-label">Brand</label>
+					<div
+						data-testid="design-finish-field"
+						class="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3.5"
+					>
+						<!-- Search + A-Z sort -->
+						<div class="flex items-center gap-2">
+							<div
+								class="flex h-[34px] flex-1 items-center gap-1.5 rounded-[8px] border border-[#d5dbe3] bg-white px-2.5 text-[#64748b] shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-colors focus-within:border-[#1a6fd4] focus-within:ring-[3px] focus-within:ring-[#1a6fd4]/12"
+							>
+								<span class="lucide-search size-3.5 shrink-0" aria-hidden="true" />
 								<input
+									v-model="colorSearch"
 									type="text"
-									:value="activeSeriesBrand"
-									disabled
-									class="eva-field-input"
+									placeholder="Search finish..."
+									aria-label="Search finish"
+									class="w-full border-0 bg-transparent text-[12.5px] text-[#0f172a] outline-none placeholder:text-[#94a3b8]"
 								/>
-							</div>
-							<div>
-								<Select
-									label="System"
-									required
-									aria-label="Frame system"
-									variant="outline"
-									side="bottom"
-									align="start"
-									:offset="5"
-									class="w-full"
-									:options="seriesVersionOptions"
-									:model-value="store.seriesVersion"
-									@update:model-value="
-										store.setSeriesVersion(String($event ?? ''))
-									"
-								/>
-							</div>
-							<div data-testid="series-sub-frame-config">
-								<Select
-									label="Frame configuration"
-									required
-									aria-label="Frame configuration"
-									variant="outline"
-									side="bottom"
-									align="start"
-									:offset="5"
-									class="w-full"
-									:options="FRAME_CONFIG_OPTIONS"
-									:model-value="frameConfig"
-									@update:model-value="
-										setFrameConfig(String($event ?? '4-side') as FrameConfig)
-									"
-								/>
-							</div>
-							<div
-								v-if="frameConfig === '3-side'"
-								class="rounded-[4px] border border-[#e3e7ee] bg-[#f7f8fa] px-3 py-2 text-[11.5px] text-[#4b5563]"
-							>
-								<div class="font-semibold text-[#2b2f36]">3 Side Open Bottom</div>
-								No bottom frame profile (floor-to-ceiling / door jamb mode).
-							</div>
-							<div
-								v-else-if="frameConfig === '3-side-threshold'"
-								class="rounded-[4px] border border-[#e3e7ee] bg-[#f7f8fa] px-3 py-2 text-[11.5px] text-[#4b5563]"
-							>
-								<div class="font-semibold text-[#2b2f36]">Low Threshold Mode</div>
-								Bottom uses low threshold sill bar; T/L/R use door frame.
-							</div>
-						</template>
-
-						<!-- Glazing Item Prototype Top Controls (Select item + Item thickness, 1 per row — NO duplicate picker) -->
-						<template v-if="row.key === 'glass' && activeGlassCell">
-							<div class="space-y-1">
-								<label class="block text-[12.5px] font-medium text-[#2b2f36]"
-									>Select item</label
+								<button
+									v-if="colorSearch"
+									type="button"
+									aria-label="Clear finish search"
+									class="flex size-4 shrink-0 items-center justify-center rounded-full text-[#94a3b8] hover:bg-[#f1f5f9] hover:text-[#475569]"
+									@click="colorSearch = ''"
 								>
-								<select
-									:value="glazeItemType"
-									aria-label="Select item"
-									class="h-[38px] w-full rounded-[3px] border border-[#cfd4da] bg-white px-2.5 text-[13px] text-[#2b2f36] focus:border-[#1a6fd4] focus:outline-none"
-									@change="
-										onChangeGlazeItemType(
-											($event.target as HTMLSelectElement).value as
-												| 'Glass'
-												| 'Panel'
-										)
-									"
-								>
-									<option value="Glass">Glass</option>
-									<option value="Panel">Panel / Wood / Steel</option>
-								</select>
+									<span class="lucide-x size-3" aria-hidden="true" />
+								</button>
 							</div>
-							<div v-if="glazeItemType === 'Glass'" class="space-y-1">
-								<label class="block text-[12.5px] font-medium text-[#2b2f36]"
-									>Item thickness</label
-								>
-								<select
-									v-model="glazeThickness"
-									aria-label="Item thickness"
-									class="h-[38px] w-full rounded-[3px] border border-[#cfd4da] bg-white px-2.5 text-[13px] text-[#2b2f36] focus:border-[#1a6fd4] focus:outline-none"
-								>
-									<option value="all">All thicknesses</option>
-									<option
-										v-for="t in availableGlassThicknesses"
-										:key="t"
-										:value="String(t)"
-									>
-										{{ t }} mm
-									</option>
-								</select>
-							</div>
-						</template>
-
-						<!-- Divider Caption -->
-						<div
-							v-if="row.key === 'mullion' || row.key === 'transom'"
-							class="text-[11px] font-bold tracking-wider uppercase text-[#475569]"
-						>
-							FRAME {{ row.key === "mullion" ? "MULLION" : "TRANSOM" }}
-						</div>
-
-						<!-- Frappe DXF Profile Selector + Compact Thumbnail Dropdown -->
-						<div
-							v-if="row.hasSelector && row.key !== 'glass'"
-							:data-testid="row.testid"
-							style="
-								display: flex;
-								flex-direction: column;
-								gap: 4px;
-								min-width: 0;
-								position: relative;
-							"
-						>
-							<span style="font-size: 12px; font-weight: 500; color: #5b6472">{{
-								row.label
-							}}</span>
 							<button
 								type="button"
-								:data-testid="`profile-picker-btn-${row.key}`"
-								:style="selectorBoxStyle"
-								@click="toggleProfileDropdown(row.key)"
+								:aria-label="colorSortAsc ? 'Sort Z to A' : 'Sort A to Z'"
+								class="flex h-[34px] shrink-0 items-center gap-1 rounded-[8px] border border-[#d5dbe3] bg-white px-2.5 text-[12px] font-medium text-[#334155] shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition hover:border-[#9aa5b4] hover:bg-[#f8fafc]"
+								@click="colorSortAsc = !colorSortAsc"
 							>
-								<template
-									v-if="row.profile && (row.profile.code || row.profile.svg)"
-								>
-									<div
-										:data-testid="`profile-thumb-${row.key}`"
-										style="
-											width: 38px;
-											height: 38px;
-											flex-shrink: 0;
-											border: 1px solid #e2e8f0;
-											border-radius: 5px;
-											background: #f8fafc;
-											display: flex;
-											align-items: center;
-											justify-content: center;
-											padding: 3px;
-											overflow: hidden;
-										"
-									>
-										<svg
-											v-if="row.profile.svg"
-											xmlns="http://www.w3.org/2000/svg"
-											:viewBox="row.profile.viewBox"
-											style="width: 100%; height: 100%; display: block"
-											preserveAspectRatio="xMidYMid meet"
-										>
-											<g :transform="row.profile.transform || undefined">
-												<path
-													:d="row.profile.svg"
-													fill="#CBD5E1"
-													stroke="#334155"
-													stroke-width="1.5"
-													fill-rule="evenodd"
-													vector-effect="non-scaling-stroke"
-												/>
-											</g>
-										</svg>
-										<span
-											v-else
-											style="
-												font-family: 'JetBrains Mono', monospace;
-												font-size: 9px;
-												font-weight: 600;
-												color: #64748b;
-											"
-										>
-											{{ row.profile.code || "—" }}
-										</span>
-									</div>
-									<div
-										style="
-											flex: 1;
-											min-width: 0;
-											display: flex;
-											flex-direction: column;
-											gap: 2px;
-										"
-									>
-										<span
-											style="
-												font-size: 12px;
-												font-weight: 600;
-												color: #14171c;
-												line-height: 1.25;
-												overflow-wrap: anywhere;
-											"
-										>
-											{{ row.profile.title }}
-										</span>
-										<span
-											v-if="row.profile.subtitle"
-											style="
-												font-family: 'JetBrains Mono', monospace;
-												font-size: 10px;
-												color: #5b6472;
-												line-height: 1.25;
-												overflow-wrap: anywhere;
-											"
-										>
-											{{ row.profile.subtitle }}
-										</span>
-									</div>
-								</template>
 								<span
-									v-else
-									style="
-										flex: 1;
-										min-width: 0;
-										line-height: 1.3;
-										overflow-wrap: anywhere;
-									"
-								>
-									{{ row.profile ? row.profile.title : row.displayLabel }}
+									class="lucide-arrow-up-down size-3 text-[#64748b]"
+									aria-hidden="true"
+								/>
+								<span>{{ colorSortAsc ? "A–Z" : "Z–A" }}</span>
+							</button>
+						</div>
+
+						<!-- Collapsible Finish Categories + Architectural Swatch Cards -->
+						<div v-for="grp in groupedFinishes" :key="grp.name" class="space-y-2">
+							<button
+								type="button"
+								class="flex h-[36px] w-full items-center justify-between rounded-[8px] px-3 text-left text-[12.5px] font-semibold transition"
+								:class="
+									colorSearch.trim() || openFinishGroup === grp.name
+										? 'bg-[#edf4ff] text-[#1a6fd4]'
+										: 'bg-[#f4f6f9] text-[#334155] hover:bg-[#eaeef4]'
+								"
+								@click="toggleFinishGroup(grp.name)"
+							>
+								<span class="flex items-center gap-2">
+									<span>{{ grp.name }}</span>
+									<span
+										class="rounded-full px-1.5 py-0.5 text-[11px] font-medium leading-none"
+										:class="
+											colorSearch.trim() || openFinishGroup === grp.name
+												? 'bg-white/80 text-[#1a6fd4]'
+												: 'bg-white/90 text-[#64748b]'
+										"
+										>{{ grp.items.length }}</span
+									>
 								</span>
 								<span
-									style="
-										width: 12px;
-										height: 12px;
-										display: inline-block;
-										flex-shrink: 0;
-										background-repeat: no-repeat;
-										background-position: center;
-										background-size: contain;
-										background-image: url('data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' width=\'12\' height=\'12\' viewBox=\'0 0 24 24\' fill=\'none\' stroke=\'%235b6472\' stroke-width=\'2\' stroke-linecap=\'round\' stroke-linejoin=\'round\'%3E%3Cpath d=\'m6 9 6 6 6-6\'/%3E%3C/svg%3E');
+									class="lucide-chevron-down size-4 transition-transform duration-200"
+									:class="
+										colorSearch.trim() || openFinishGroup === grp.name
+											? 'rotate-180'
+											: ''
 									"
 									aria-hidden="true"
 								/>
 							</button>
-							<!-- Compact Role-Filtered Thumbnail Dropdown -->
-							<div
-								v-if="openProfileDropdown === row.key"
-								:data-testid="`profile-dropdown-${row.key}`"
-								class="mt-1 flex max-h-[250px] flex-col gap-1 overflow-y-auto rounded-[4px] border border-[#cfd4da] bg-white p-1.5 shadow-[0_6px_18px_rgba(0,0,0,0.12)]"
+							<SmoothCollapse
+								:open="Boolean(colorSearch.trim()) || openFinishGroup === grp.name"
+								:animate="flyoutInnerAnimate"
 							>
-								<button
-									v-for="opt in profilesForDropdown(row.key as ProfileRoleKey)"
-									:key="opt.code"
-									type="button"
-									data-testid="profile-dropdown-item"
-									class="flex w-full items-center gap-2.5 rounded-[3px] border p-1.5 text-left transition"
-									:class="
-										(row.profile?.code || '') === opt.code
-											? 'border-[#1a6fd4] bg-[#eef5ff]'
-											: 'border-transparent hover:bg-[#f5f7fa]'
-									"
-									@click="
-										selectDropdownProfile(
-											row.key as ProfileRoleKey,
-											row.key,
-											opt.code
-										)
-									"
-								>
-									<div
-										class="flex size-[34px] shrink-0 items-center justify-center overflow-hidden rounded-[3px] border border-[#e2e8f0] bg-[#f8fafc] p-0.5"
-									>
-										<svg
-											v-if="opt.svg"
-											xmlns="http://www.w3.org/2000/svg"
-											:viewBox="opt.viewBox"
-											class="block h-full w-full"
-											preserveAspectRatio="xMidYMid meet"
-										>
-											<g :transform="opt.transform || undefined">
-												<path
-													:d="opt.svg"
-													fill="#CBD5E1"
-													stroke="#334155"
-													stroke-width="1.5"
-													fill-rule="evenodd"
-													vector-effect="non-scaling-stroke"
-												/>
-											</g>
-										</svg>
-										<span
-											v-else
-											class="font-mono text-[8.5px] font-semibold text-[#64748b]"
-											>{{ opt.code }}</span
-										>
-									</div>
-									<div class="min-w-0 flex-1">
-										<div
-											class="truncate text-[12px] font-semibold text-[#14171c]"
-										>
-											{{ opt.title }}
-										</div>
-										<div class="truncate font-mono text-[10px] text-[#5b6472]">
-											{{ opt.subtitle || opt.code }}
-										</div>
-									</div>
-								</button>
-								<div
-									v-if="!profilesForDropdown(row.key as ProfileRoleKey).length"
-									class="px-2 py-2 text-[11.5px] text-[#6b7280]"
-								>
-									No {{ row.label.toLowerCase() }} profiles in this series.
-								</div>
-								<button
-									type="button"
-									data-testid="profile-dropdown-browse-all"
-									class="mt-0.5 border-t border-[#eef0f3] px-2 pt-1.5 pb-0.5 text-left text-[11px] font-medium text-[#1a6fd4] hover:underline"
-									@click="
-										openProfileDropdown = null;
-										row.onOpen?.();
-									"
-								>
-									Browse full catalog...
-								</button>
-							</div>
-							<Select
-								v-if="row.onSelect && (row.selectLabel || row.selectAriaLabel)"
-								style="display: none"
-								:label="row.selectLabel"
-								:aria-label="row.selectAriaLabel"
-								:options="row.options"
-								:model-value="row.modelValue"
-								@update:model-value="row.onSelect(optStr($event))"
-							/>
-						</div>
-						<div
-							v-else-if="row.hasSelector && row.key === 'glass'"
-							:data-testid="row.testid"
-							style="display: flex; flex-direction: column; gap: 4px; min-width: 0"
-						>
-							<Select
-								v-if="row.onSelect && (row.selectLabel || row.selectAriaLabel)"
-								style="display: none"
-								:label="row.selectLabel"
-								:aria-label="row.selectAriaLabel"
-								:options="row.options"
-								:model-value="row.modelValue"
-								@update:model-value="row.onSelect(optStr($event))"
-							/>
-						</div>
-
-						<!-- Sub-panel: Frame (Single-open Top / Left / Bottom / Right accordions + cut specs) -->
-						<template v-if="row.key === 'frame'">
-							<div class="flex flex-col gap-2">
-								<div
-									v-for="s in frameSidesList"
-									:key="s.side"
-									class="overflow-hidden rounded-[4px]"
-								>
+								<div class="grid grid-cols-2 gap-2.5 px-0.5 py-1">
 									<button
+										v-for="f in grp.items"
+										:key="f.name"
 										type="button"
-										:data-testid="`frame-side-acc-${s.side}`"
-										class="flex h-[40px] w-full items-center justify-between px-3 text-left text-[13px] font-semibold transition"
+										data-testid="finish-swatch-tile"
+										:aria-pressed="isSwatchActive(f.name)"
+										class="group flex flex-col overflow-hidden rounded-[9px] border bg-white p-1.5 text-left transition-all"
 										:class="
-											openFrameSide === s.side
-												? 'bg-[#e6effb] text-[#1a6fd4]'
-												: 'bg-[#f0f1f3] text-[#2b2f36] hover:bg-[#e7e9ed]'
+											isSwatchActive(f.name)
+												? 'border-[#1a6fd4] bg-[#f4f8ff] shadow-xs ring-2 ring-[#1a6fd4]/20'
+												: 'border-[#e2e8f0] hover:-translate-y-[1px] hover:border-[#b6c6dd] hover:shadow-xs'
 										"
-										@click="toggleFrameSide(s.side)"
+										@click="pickFinishSwatch(f.name)"
 									>
-										<span class="flex items-center gap-2">
-											<span>{{ s.label }}</span>
+										<span
+											class="relative block h-12 w-full overflow-hidden rounded-[6px] ring-1 ring-inset ring-black/12"
+											:style="{
+												backgroundColor: f.color || '#8A8F98',
+												backgroundImage:
+													'linear-gradient(180deg, rgba(255,255,255,0.14) 0%, rgba(0,0,0,0.06) 100%)',
+											}"
+										>
 											<span
-												v-if="isFrameSideOverridden(s.side)"
-												class="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800"
+												v-if="isSwatchActive(f.name)"
+												class="absolute top-1.5 right-1.5 flex size-5 items-center justify-center rounded-full bg-white text-[#1a6fd4] shadow-sm ring-1 ring-[#1a6fd4]/20"
 											>
-												Overridden
+												<span
+													class="lucide-check size-3 stroke-[2.5]"
+													aria-hidden="true"
+												/>
 											</span>
 										</span>
-										<span class="text-xs">{{
-											openFrameSide === s.side ? "∧" : "∨"
-										}}</span>
+										<div class="w-full px-1 pt-1.5 pb-0.5">
+											<div
+												class="truncate text-[12px] leading-[15px] font-medium text-[#0f172a]"
+											>
+												{{ f.finish_name || f.name }}
+											</div>
+											<div
+												v-if="
+													(f.finish_name && f.finish_name !== f.name) ||
+													f.color
+												"
+												class="mt-0.5 truncate text-[10.5px] leading-[14px] text-[#64748b]"
+											>
+												{{
+													f.finish_name && f.finish_name !== f.name
+														? f.name
+														: f.color
+												}}
+											</div>
+										</div>
 									</button>
+								</div>
+							</SmoothCollapse>
+						</div>
+
+						<div
+							v-if="!groupedFinishes.length"
+							class="rounded-[8px] border border-dashed border-[#dcdfe4] px-3 py-6 text-center text-xs text-[#64748b]"
+						>
+							No matching finishes found.
+						</div>
+					</div>
+					<div
+						class="flex h-[54px] shrink-0 items-center justify-between gap-2 border-t border-[#edf0f4] bg-[#fafbfd] px-3.5"
+					>
+						<div
+							data-testid="finish-draft-preview"
+							class="flex min-w-0 flex-1 items-center gap-2"
+						>
+							<span
+								class="size-4 shrink-0 rounded-[4px] ring-1 ring-inset ring-black/15"
+								:style="{ backgroundColor: finishColorFor(draftFinish) }"
+							/>
+							<span class="truncate text-[12px] font-medium text-[#334155]">
+								{{ draftFinishLabel }}
+							</span>
+						</div>
+						<div class="flex shrink-0 items-center gap-2">
+							<button
+								type="button"
+								class="h-[32px] rounded-[7px] px-3 text-[12.5px] font-medium text-[#475569] transition-colors hover:bg-[#e2e8f0]/60 hover:text-[#0f172a]"
+								@click="cancelFlyout"
+							>
+								Cancel
+							</button>
+							<button
+								type="button"
+								data-testid="finish-apply-btn"
+								:disabled="!hasFinishChanges"
+								class="h-[32px] rounded-[7px] px-3.5 text-[12.5px] font-semibold transition-colors"
+								:class="
+									hasFinishChanges
+										? 'bg-[#1a6fd4] text-white shadow-xs hover:bg-[#155db3]'
+										: 'cursor-not-allowed bg-[#e2e8f0] text-[#94a3b8]'
+								"
+								@click="applyFlyout"
+							>
+								Apply
+							</button>
+						</div>
+					</div>
+				</div>
+			</section>
+		</Transition>
+
+		<!-- ─── DOCKED SECONDARY FLYOUT: FRAME / SASH / DIVIDER / GLAZING / BEAD (.fly, 320px) ── -->
+		<Transition
+			name="eva-fly"
+			@before-enter="freezeFlyoutInnerAnim()"
+			@after-enter="onFlyoutAfterEnter"
+			@before-leave="onFlyoutLeaveStart"
+		>
+			<section
+				v-show="flyoutOpen && flyoutKey !== 'finish'"
+				data-testid="series-profiles-card"
+				class="eva-fly-drawer relative z-10 flex min-h-0 w-full shrink-0 flex-col overflow-hidden border-b border-[#dcdfe4] bg-white shadow-[2px_0_8px_rgba(0,0,0,0.06)] md:w-[320px] md:items-end md:border-r md:border-b-0"
+				style="font-family: 'Segoe UI', Inter, Arial, sans-serif"
+			>
+				<div class="eva-fly-inner flex min-h-0 w-full flex-1 flex-col md:w-[320px]">
+					<div
+						class="flex h-[48px] shrink-0 items-center justify-between border-b border-[#edf0f4] px-3.5"
+					>
+						<span class="text-[14.5px] font-semibold text-[#0f172a]">{{
+							flyoutTitle
+						}}</span>
+						<button
+							type="button"
+							aria-label="Close property drawer"
+							class="flex size-7 items-center justify-center rounded-[6px] text-[#64748b] transition-colors hover:bg-[#f1f5f9] hover:text-[#0f172a]"
+							@click="flyoutKey === 'bead' ? applyFlyout() : cancelFlyout()"
+						>
+							<span class="lucide-x size-4" aria-hidden="true" />
+						</button>
+					</div>
+
+					<div
+						data-testid="eva-secondary-flyout"
+						class="eva-fly-body flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3.5"
+					>
+						<template v-for="row in seriesProfileRows" :key="row.key">
+							<div v-show="flyoutKey === row.key" class="flex flex-col gap-3">
+								<!-- Frame F1 Exact Prototype Top Controls (Brand, System, Frame configuration, Mode info) -->
+								<template v-if="row.key === 'frame'">
+									<div>
+										<label class="eva-field-label">Brand</label>
+										<input
+											type="text"
+											:value="activeSeriesBrand"
+											disabled
+											class="eva-field-input"
+										/>
+									</div>
+									<div>
+										<Select
+											label="System"
+											required
+											aria-label="Frame system"
+											variant="outline"
+											side="bottom"
+											align="start"
+											:offset="5"
+											class="w-full"
+											:options="seriesVersionOptions"
+											:model-value="store.seriesVersion"
+											@update:model-value="
+												store.setSeriesVersion(String($event ?? ''))
+											"
+										/>
+									</div>
+									<div data-testid="series-sub-frame-config">
+										<Select
+											label="Frame configuration"
+											required
+											aria-label="Frame configuration"
+											variant="outline"
+											side="bottom"
+											align="start"
+											:offset="5"
+											class="w-full"
+											:options="FRAME_CONFIG_OPTIONS"
+											:model-value="frameConfig"
+											@update:model-value="
+												setFrameConfig(
+													String($event ?? '4-side') as FrameConfig
+												)
+											"
+										/>
+									</div>
 									<div
-										v-show="openFrameSide === s.side"
-										class="space-y-2 border border-t-0 border-[#e5e7eb] bg-white p-2.5"
+										v-if="frameConfig === '3-side'"
+										class="rounded-[4px] border border-[#e3e7ee] bg-[#f7f8fa] px-3 py-2 text-[11.5px] text-[#4b5563]"
 									>
-										<label class="block text-[12px] font-medium text-[#2b2f36]"
-											>Profile</label
+										<div class="font-semibold text-[#2b2f36]">
+											3 Side Open Bottom
+										</div>
+										No bottom frame profile (floor-to-ceiling / door jamb
+										mode).
+									</div>
+									<div
+										v-else-if="frameConfig === '3-side-threshold'"
+										class="rounded-[4px] border border-[#e3e7ee] bg-[#f7f8fa] px-3 py-2 text-[11.5px] text-[#4b5563]"
+									>
+										<div class="font-semibold text-[#2b2f36]">
+											Low Threshold Mode
+										</div>
+										Bottom uses low threshold sill bar; T/L/R use door frame.
+									</div>
+								</template>
+
+								<!-- Glazing Item Prototype Top Controls (Select item + Item thickness, 1 per row — NO duplicate picker) -->
+								<template v-if="row.key === 'glass' && activeGlassCell">
+									<div class="relative space-y-1">
+										<label
+											class="block text-[12.5px] font-medium text-[#2b2f36]"
+											>Select item</label
 										>
 										<button
 											type="button"
-											:data-testid="`profile-picker-btn-F1.${s.side}`"
-											:style="selectorBoxStyle"
-											@click="toggleProfileDropdown(`F1.${s.side}`)"
+											aria-label="Select item"
+											data-testid="glaze-item-type-btn"
+											class="flex h-[38px] w-full items-center justify-between gap-2 rounded-[4px] border border-[#cfd4da] bg-white px-2.5 text-left text-[13px] text-[#2b2f36] transition hover:border-[#9ca3af] focus:border-[#1a6fd4] focus:outline-none"
+											@click="
+												openGlazeDropdown =
+													openGlazeDropdown === 'type' ? null : 'type'
+											"
+										>
+											<span class="min-w-0 flex-1 truncate">{{
+												glazeItemType === "Panel"
+													? "Panel / Wood / Steel"
+													: "Glass"
+											}}</span>
+											<span
+												class="lucide-chevron-down size-3.5 shrink-0 text-[#5b6472]"
+												aria-hidden="true"
+											/>
+										</button>
+										<div
+											v-if="openGlazeDropdown === 'type'"
+											data-testid="glaze-item-type-menu"
+											class="eva-dropdown-reveal absolute left-0 right-0 z-50 mt-1 max-h-[200px] w-full overflow-y-auto rounded-[6px] border border-[#d1d5db] bg-white p-1 shadow-[0_8px_20px_rgba(15,23,42,0.12)]"
+										>
+											<button
+												v-for="opt in [
+											{ label: 'Glass', value: 'Glass' as const },
+											{
+												label: 'Panel / Wood / Steel',
+												value: 'Panel' as const,
+											},
+										]"
+												:key="opt.value"
+												type="button"
+												class="flex w-full items-center justify-between rounded-[4px] px-2.5 py-1.5 text-left text-[12.5px] leading-snug transition"
+												:class="
+													glazeItemType === opt.value
+														? 'bg-[#eef5ff] font-medium text-[#1a6fd4]'
+														: 'text-[#1f2937] hover:bg-[#f3f4f6]'
+												"
+												@click="
+													openGlazeDropdown = null;
+													onChangeGlazeItemType(opt.value);
+												"
+											>
+												<span>{{ opt.label }}</span>
+											</button>
+										</div>
+									</div>
+									<div
+										v-if="glazeItemType === 'Glass'"
+										class="relative space-y-1"
+									>
+										<label
+											class="block text-[12.5px] font-medium text-[#2b2f36]"
+											>Item thickness</label
+										>
+										<button
+											type="button"
+											aria-label="Item thickness"
+											data-testid="glaze-thickness-btn"
+											class="flex h-[38px] w-full items-center justify-between gap-2 rounded-[4px] border border-[#cfd4da] bg-white px-2.5 text-left text-[13px] text-[#2b2f36] transition hover:border-[#9ca3af] focus:border-[#1a6fd4] focus:outline-none"
+											@click="
+												openGlazeDropdown =
+													openGlazeDropdown === 'thickness'
+														? null
+														: 'thickness'
+											"
+										>
+											<span class="min-w-0 flex-1 truncate"
+												>{{ glazeThickness }} mm</span
+											>
+											<span
+												class="lucide-chevron-down size-3.5 shrink-0 text-[#5b6472]"
+												aria-hidden="true"
+											/>
+										</button>
+										<div
+											v-if="openGlazeDropdown === 'thickness'"
+											data-testid="glaze-thickness-menu"
+											class="eva-dropdown-reveal absolute left-0 right-0 z-50 mt-1 max-h-[220px] w-full overflow-y-auto rounded-[6px] border border-[#d1d5db] bg-white p-1 shadow-[0_8px_20px_rgba(15,23,42,0.12)]"
+										>
+											<button
+												v-for="t in availableGlassThicknesses"
+												:key="t"
+												type="button"
+												class="flex w-full items-center justify-between rounded-[4px] px-2.5 py-1.5 text-left text-[12.5px] leading-snug transition"
+												:class="
+													glazeThickness === String(t)
+														? 'bg-[#eef5ff] font-medium text-[#1a6fd4]'
+														: 'text-[#1f2937] hover:bg-[#f3f4f6]'
+												"
+												@click="selectGlazeThickness(String(t))"
+											>
+												<span>{{ t }} mm</span>
+											</button>
+										</div>
+									</div>
+								</template>
+
+								<!-- Divider Caption -->
+								<div
+									v-if="row.key === 'mullion' || row.key === 'transom'"
+									class="text-[11px] font-bold tracking-wider uppercase text-[#475569]"
+								>
+									FRAME {{ row.key === "mullion" ? "MULLION" : "TRANSOM" }}
+								</div>
+
+								<!-- Frappe DXF Profile Selector + Compact Thumbnail Dropdown -->
+								<div
+									v-if="row.hasSelector && row.key !== 'glass'"
+									:data-testid="row.testid"
+									style="
+										display: flex;
+										flex-direction: column;
+										gap: 4px;
+										min-width: 0;
+										position: relative;
+									"
+								>
+									<span
+										style="font-size: 12px; font-weight: 500; color: #5b6472"
+										>{{ row.label }}</span
+									>
+									<button
+										type="button"
+										:data-testid="`profile-picker-btn-${row.key}`"
+										:style="selectorBoxStyle"
+										@click="toggleProfileDropdown(row.key)"
+									>
+										<template
+											v-if="
+												row.profile &&
+												(row.profile.code || row.profile.svg)
+											"
 										>
 											<div
-												class="flex size-[36px] shrink-0 items-center justify-center overflow-hidden rounded-[4px] border border-[#e2e8f0] bg-[#f8fafc] p-0.5"
+												:data-testid="`profile-thumb-${row.key}`"
+												style="
+													width: 38px;
+													height: 38px;
+													flex-shrink: 0;
+													border: 1px solid #e2e8f0;
+													border-radius: 5px;
+													background: #f8fafc;
+													display: flex;
+													align-items: center;
+													justify-content: center;
+													padding: 3px;
+													overflow: hidden;
+												"
 											>
 												<svg
-													v-if="
-														resolveProfilePreview(
-															'frame',
-															store.design.profiles?.[
-																`F1.${s.side}`
-															] || frameProfileValue
-														).svg
-													"
+													v-if="row.profile.svg"
 													xmlns="http://www.w3.org/2000/svg"
-													:viewBox="
-														resolveProfilePreview(
-															'frame',
-															store.design.profiles?.[
-																`F1.${s.side}`
-															] || frameProfileValue
-														).viewBox
+													:viewBox="row.profile.viewBox"
+													style="
+														width: 100%;
+														height: 100%;
+														display: block;
 													"
-													class="block h-full w-full"
 													preserveAspectRatio="xMidYMid meet"
 												>
 													<g
 														:transform="
-															resolveProfilePreview(
-																'frame',
-																store.design.profiles?.[
-																	`F1.${s.side}`
-																] || frameProfileValue
-															).transform || undefined
+															row.profile.transform || undefined
 														"
 													>
 														<path
-															:d="
-																resolveProfilePreview(
-																	'frame',
-																	store.design.profiles?.[
-																		`F1.${s.side}`
-																	] || frameProfileValue
-																).svg
-															"
+															:d="row.profile.svg"
 															fill="#CBD5E1"
 															stroke="#334155"
 															stroke-width="1.5"
@@ -4077,1541 +4349,2108 @@ const flyoutTitle = computed(() => {
 												</svg>
 												<span
 													v-else
-													class="font-mono text-[9px] font-semibold text-[#64748b]"
+													style="
+														font-family: 'JetBrains Mono', monospace;
+														font-size: 9px;
+														font-weight: 600;
+														color: #64748b;
+													"
 												>
-													{{
-														resolveProfilePreview(
-															"frame",
-															store.design.profiles?.[
-																`F1.${s.side}`
-															] || frameProfileValue
-														).code || "—"
-													}}
+													{{ row.profile.code || "—" }}
 												</span>
+											</div>
+											<div
+												style="
+													flex: 1;
+													min-width: 0;
+													display: flex;
+													flex-direction: column;
+													gap: 2px;
+												"
+											>
+												<span
+													style="
+														font-size: 12px;
+														font-weight: 600;
+														color: #14171c;
+														line-height: 1.25;
+														overflow-wrap: anywhere;
+													"
+												>
+													{{ row.profile.title }}
+												</span>
+												<span
+													v-if="row.profile.subtitle"
+													style="
+														font-family: 'JetBrains Mono', monospace;
+														font-size: 10px;
+														color: #5b6472;
+														line-height: 1.25;
+														overflow-wrap: anywhere;
+													"
+												>
+													{{ row.profile.subtitle }}
+												</span>
+											</div>
+										</template>
+										<span
+											v-else
+											style="
+												flex: 1;
+												min-width: 0;
+												line-height: 1.3;
+												overflow-wrap: anywhere;
+											"
+										>
+											{{
+												row.profile ? row.profile.title : row.displayLabel
+											}}
+										</span>
+										<span
+											style="
+												width: 12px;
+												height: 12px;
+												display: inline-block;
+												flex-shrink: 0;
+												background-repeat: no-repeat;
+												background-position: center;
+												background-size: contain;
+												background-image: url('data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' width=\'12\' height=\'12\' viewBox=\'0 0 24 24\' fill=\'none\' stroke=\'%235b6472\' stroke-width=\'2\' stroke-linecap=\'round\' stroke-linejoin=\'round\'%3E%3Cpath d=\'m6 9 6 6 6-6\'/%3E%3C/svg%3E');
+											"
+											aria-hidden="true"
+										/>
+									</button>
+									<!-- Compact Role-Filtered Thumbnail Dropdown -->
+									<div
+										v-if="openProfileDropdown === row.key"
+										:data-testid="`profile-dropdown-${row.key}`"
+										class="eva-dropdown-reveal mt-1 flex max-h-[250px] flex-col gap-1 overflow-y-auto rounded-[4px] border border-[#cfd4da] bg-white p-1.5 shadow-[0_6px_18px_rgba(0,0,0,0.12)]"
+									>
+										<button
+											v-for="opt in profilesForDropdown(row.key as ProfileRoleKey)"
+											:key="opt.code"
+											type="button"
+											data-testid="profile-dropdown-item"
+											class="flex w-full items-center gap-2.5 rounded-[3px] border p-1.5 text-left transition"
+											:class="
+												(row.profile?.code || '') === opt.code
+													? 'border-[#1a6fd4] bg-[#eef5ff]'
+													: 'border-transparent hover:bg-[#f5f7fa]'
+											"
+											@click="
+												selectDropdownProfile(
+													row.key as ProfileRoleKey,
+													row.key,
+													opt.code
+												)
+											"
+										>
+											<div
+												class="flex size-[34px] shrink-0 items-center justify-center overflow-hidden rounded-[3px] border border-[#e2e8f0] bg-[#f8fafc] p-0.5"
+											>
+												<svg
+													v-if="opt.svg"
+													xmlns="http://www.w3.org/2000/svg"
+													:viewBox="opt.viewBox"
+													class="block h-full w-full"
+													preserveAspectRatio="xMidYMid meet"
+												>
+													<g :transform="opt.transform || undefined">
+														<path
+															:d="opt.svg"
+															fill="#CBD5E1"
+															stroke="#334155"
+															stroke-width="1.5"
+															fill-rule="evenodd"
+															vector-effect="non-scaling-stroke"
+														/>
+													</g>
+												</svg>
+												<span
+													v-else
+													class="font-mono text-[8.5px] font-semibold text-[#64748b]"
+													>{{ opt.code }}</span
+												>
 											</div>
 											<div class="min-w-0 flex-1">
 												<div
 													class="truncate text-[12px] font-semibold text-[#14171c]"
 												>
-													{{
-														store.design.profiles?.[`F1.${s.side}`]
-															? resolveProfilePreview(
-																	"frame",
-																	store.design.profiles[
-																		`F1.${s.side}`
-																	]
-															  ).title
-															: `Series default (${
-																	resolveProfilePreview(
-																		"frame",
-																		frameProfileValue
-																	).code || "Rule"
-															  })`
-													}}
+													{{ opt.title }}
 												</div>
 												<div
 													class="truncate font-mono text-[10px] text-[#5b6472]"
 												>
-													{{
-														resolveProfilePreview(
-															"frame",
-															store.design.profiles?.[
-																`F1.${s.side}`
-															] || frameProfileValue
-														).subtitle
-													}}
+													{{ opt.subtitle || opt.code }}
 												</div>
 											</div>
-											<span
-												style="
-													width: 12px;
-													height: 12px;
-													display: inline-block;
-													flex-shrink: 0;
-													background-repeat: no-repeat;
-													background-position: center;
-													background-size: contain;
-													background-image: url('data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' width=\'12\' height=\'12\' viewBox=\'0 0 24 24\' fill=\'none\' stroke=\'%235b6472\' stroke-width=\'2\' stroke-linecap=\'round\' stroke-linejoin=\'round\'%3E%3Cpath d=\'m6 9 6 6 6-6\'/%3E%3C/svg%3E');
-												"
-												aria-hidden="true"
-											/>
 										</button>
 										<div
-											v-if="openProfileDropdown === `F1.${s.side}`"
-											:data-testid="`profile-dropdown-F1.${s.side}`"
-											class="flex max-h-[220px] flex-col gap-1 overflow-y-auto rounded-[4px] border border-[#cfd4da] bg-white p-1.5 shadow-[0_6px_18px_rgba(0,0,0,0.12)]"
+											v-if="!profilesForDropdown(row.key as ProfileRoleKey).length"
+											class="px-2 py-2 text-[11.5px] text-[#6b7280]"
 										>
-											<button
-												type="button"
-												class="flex w-full items-center gap-2 rounded-[3px] px-2 py-1.5 text-left text-[12px] font-medium transition"
-												:class="
-													!store.design.profiles?.[`F1.${s.side}`]
-														? 'bg-[#eef5ff] text-[#1a6fd4]'
-														: 'text-[#2b2f36] hover:bg-[#f5f7fa]'
-												"
-												@click="
-													openProfileDropdown = null;
-													resetFrameSideOverride(s.side);
-												"
-											>
-												<span
-													>Series default ({{
-														resolveProfilePreview(
-															"frame",
-															frameProfileValue
-														).code || "Rule"
-													}})</span
-												>
-											</button>
-											<button
-												v-for="opt in profilesForDropdown('frame')"
-												:key="opt.code"
-												type="button"
-												data-testid="profile-dropdown-item"
-												class="flex w-full items-center gap-2.5 rounded-[3px] border p-1.5 text-left transition"
-												:class="
-													store.design.profiles?.[`F1.${s.side}`] ===
-													opt.code
-														? 'border-[#1a6fd4] bg-[#eef5ff]'
-														: 'border-transparent hover:bg-[#f5f7fa]'
-												"
-												@click="
-													selectDropdownProfile(
-														'frame',
-														`F1.${s.side}`,
-														opt.code
-													)
-												"
-											>
-												<div
-													class="flex size-[32px] shrink-0 items-center justify-center overflow-hidden rounded-[3px] border border-[#e2e8f0] bg-[#f8fafc] p-0.5"
-												>
-													<svg
-														v-if="opt.svg"
-														xmlns="http://www.w3.org/2000/svg"
-														:viewBox="opt.viewBox"
-														class="block h-full w-full"
-														preserveAspectRatio="xMidYMid meet"
-													>
-														<g :transform="opt.transform || undefined">
-															<path
-																:d="opt.svg"
-																fill="#CBD5E1"
-																stroke="#334155"
-																stroke-width="1.5"
-																fill-rule="evenodd"
-																vector-effect="non-scaling-stroke"
-															/>
-														</g>
-													</svg>
-													<span
-														v-else
-														class="font-mono text-[8.5px] font-semibold text-[#64748b]"
-														>{{ opt.code }}</span
-													>
-												</div>
-												<div class="min-w-0 flex-1">
-													<div
-														class="truncate text-[12px] font-semibold text-[#14171c]"
-													>
-														{{ opt.title }}
-													</div>
-													<div
-														class="truncate font-mono text-[10px] text-[#5b6472]"
-													>
-														{{ opt.subtitle || opt.code }}
-													</div>
-												</div>
-											</button>
+											No {{ row.label.toLowerCase() }} profiles in this
+											series.
 										</div>
-										<div
-											v-if="isFrameSideOverridden(s.side)"
-											class="flex justify-end pt-0.5"
+										<button
+											type="button"
+											data-testid="profile-dropdown-browse-all"
+											class="mt-0.5 border-t border-[#eef0f3] px-2 pt-1.5 pb-0.5 text-left text-[11px] font-medium text-[#1a6fd4] hover:underline"
+											@click="
+												openProfileDropdown = null;
+												row.onOpen?.();
+											"
 										>
-											<button
-												type="button"
-												class="text-[11.5px] font-medium text-red-600 hover:underline"
-												@click="resetFrameSideOverride(s.side)"
-											>
-												Reset to rule
-											</button>
-										</div>
+											Browse full catalog...
+										</button>
 									</div>
+									<Select
+										v-if="
+											row.onSelect &&
+											(row.selectLabel || row.selectAriaLabel)
+										"
+										style="display: none"
+										:label="row.selectLabel"
+										:aria-label="row.selectAriaLabel"
+										:options="row.options"
+										:model-value="row.modelValue"
+										@update:model-value="row.onSelect(optStr($event))"
+									/>
 								</div>
-							</div>
-
-							<div data-testid="series-sub-frame" :style="subPanelStyle">
 								<div
+									v-else-if="row.hasSelector && row.key === 'glass'"
+									:data-testid="row.testid"
 									style="
 										display: flex;
 										flex-direction: column;
 										gap: 4px;
-										font-size: 11px;
+										min-width: 0;
 									"
 								>
-									<div
-										style="
-											display: grid;
-											grid-template-columns: repeat(2, minmax(0, 1fr));
-											gap: 6px 10px;
+									<Select
+										v-if="
+											row.onSelect &&
+											(row.selectLabel || row.selectAriaLabel)
 										"
-									>
+										style="display: none"
+										:label="row.selectLabel"
+										:aria-label="row.selectAriaLabel"
+										:options="row.options"
+										:model-value="row.modelValue"
+										@update:model-value="row.onSelect(optStr($event))"
+									/>
+								</div>
+
+								<!-- Sub-panel: Frame (Single-open Top / Left / Bottom / Right accordions + cut specs) -->
+								<template v-if="row.key === 'frame'">
+									<div class="flex flex-col gap-2">
+										<div
+											v-for="s in frameSidesList"
+											:key="s.side"
+											class="overflow-hidden rounded-[4px]"
+										>
+											<button
+												type="button"
+												:data-testid="`frame-side-acc-${s.side}`"
+												class="flex h-[40px] w-full items-center justify-between px-3 text-left text-[13px] font-semibold transition"
+												:class="
+													openFrameSide === s.side
+														? 'bg-[#e6effb] text-[#1a6fd4]'
+														: 'bg-[#f0f1f3] text-[#2b2f36] hover:bg-[#e7e9ed]'
+												"
+												@click="toggleFrameSide(s.side)"
+											>
+												<span class="flex items-center gap-2">
+													<span>{{ s.label }}</span>
+													<span
+														v-if="isFrameSideOverridden(s.side)"
+														class="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800"
+													>
+														Overridden
+													</span>
+												</span>
+												<span class="text-xs">{{
+													openFrameSide === s.side ? "∧" : "∨"
+												}}</span>
+											</button>
+											<SmoothCollapse
+												:open="openFrameSide === s.side"
+												:animate="flyoutInnerAnimate"
+											>
+												<div
+													class="space-y-2 border border-t-0 border-[#e5e7eb] bg-white p-2.5"
+												>
+													<label
+														class="block text-[12px] font-medium text-[#2b2f36]"
+														>Profile</label
+													>
+													<button
+														type="button"
+														:data-testid="`profile-picker-btn-F1.${s.side}`"
+														:style="selectorBoxStyle"
+														@click="
+															toggleProfileDropdown(`F1.${s.side}`)
+														"
+													>
+														<div
+															class="flex size-[36px] shrink-0 items-center justify-center overflow-hidden rounded-[4px] border border-[#e2e8f0] bg-[#f8fafc] p-0.5"
+														>
+															<svg
+																v-if="
+																	resolveProfilePreview(
+																		'frame',
+																		store.design.profiles?.[
+																			`F1.${s.side}`
+																		] || frameProfileValue
+																	).svg
+																"
+																xmlns="http://www.w3.org/2000/svg"
+																:viewBox="
+																	resolveProfilePreview(
+																		'frame',
+																		store.design.profiles?.[
+																			`F1.${s.side}`
+																		] || frameProfileValue
+																	).viewBox
+																"
+																class="block h-full w-full"
+																preserveAspectRatio="xMidYMid meet"
+															>
+																<g
+																	:transform="
+																		resolveProfilePreview(
+																			'frame',
+																			store.design
+																				.profiles?.[
+																				`F1.${s.side}`
+																			] || frameProfileValue
+																		).transform || undefined
+																	"
+																>
+																	<path
+																		:d="
+																			resolveProfilePreview(
+																				'frame',
+																				store.design
+																					.profiles?.[
+																					`F1.${s.side}`
+																				] ||
+																					frameProfileValue
+																			).svg
+																		"
+																		fill="#CBD5E1"
+																		stroke="#334155"
+																		stroke-width="1.5"
+																		fill-rule="evenodd"
+																		vector-effect="non-scaling-stroke"
+																	/>
+																</g>
+															</svg>
+															<span
+																v-else
+																class="font-mono text-[9px] font-semibold text-[#64748b]"
+															>
+																{{
+																	resolveProfilePreview(
+																		"frame",
+																		store.design.profiles?.[
+																			`F1.${s.side}`
+																		] || frameProfileValue
+																	).code || "—"
+																}}
+															</span>
+														</div>
+														<div class="min-w-0 flex-1">
+															<div
+																class="truncate text-[12px] font-semibold text-[#14171c]"
+															>
+																{{
+																	store.design.profiles?.[
+																		`F1.${s.side}`
+																	]
+																		? resolveProfilePreview(
+																				"frame",
+																				store.design
+																					.profiles[
+																					`F1.${s.side}`
+																				]
+																		  ).title
+																		: `Series default (${
+																				resolveProfilePreview(
+																					"frame",
+																					frameProfileValue
+																				).code || "Rule"
+																		  })`
+																}}
+															</div>
+															<div
+																class="truncate font-mono text-[10px] text-[#5b6472]"
+															>
+																{{
+																	resolveProfilePreview(
+																		"frame",
+																		store.design.profiles?.[
+																			`F1.${s.side}`
+																		] || frameProfileValue
+																	).subtitle
+																}}
+															</div>
+														</div>
+														<span
+															style="
+																width: 12px;
+																height: 12px;
+																display: inline-block;
+																flex-shrink: 0;
+																background-repeat: no-repeat;
+																background-position: center;
+																background-size: contain;
+																background-image: url('data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' width=\'12\' height=\'12\' viewBox=\'0 0 24 24\' fill=\'none\' stroke=\'%235b6472\' stroke-width=\'2\' stroke-linecap=\'round\' stroke-linejoin=\'round\'%3E%3Cpath d=\'m6 9 6 6 6-6\'/%3E%3C/svg%3E');
+															"
+															aria-hidden="true"
+														/>
+													</button>
+													<div
+														v-if="
+															openProfileDropdown === `F1.${s.side}`
+														"
+														:data-testid="`profile-dropdown-F1.${s.side}`"
+														class="eva-dropdown-reveal flex max-h-[220px] flex-col gap-1 overflow-y-auto rounded-[4px] border border-[#cfd4da] bg-white p-1.5 shadow-[0_6px_18px_rgba(0,0,0,0.12)]"
+													>
+														<button
+															type="button"
+															class="flex w-full items-center gap-2 rounded-[3px] px-2 py-1.5 text-left text-[12px] font-medium transition"
+															:class="
+																!store.design.profiles?.[
+																	`F1.${s.side}`
+																]
+																	? 'bg-[#eef5ff] text-[#1a6fd4]'
+																	: 'text-[#2b2f36] hover:bg-[#f5f7fa]'
+															"
+															@click="
+																openProfileDropdown = null;
+																resetFrameSideOverride(s.side);
+															"
+														>
+															<span
+																>Series default ({{
+																	resolveProfilePreview(
+																		"frame",
+																		frameProfileValue
+																	).code || "Rule"
+																}})</span
+															>
+														</button>
+														<button
+															v-for="opt in profilesForDropdown(
+																'frame'
+															)"
+															:key="opt.code"
+															type="button"
+															data-testid="profile-dropdown-item"
+															class="flex w-full items-center gap-2.5 rounded-[3px] border p-1.5 text-left transition"
+															:class="
+																store.design.profiles?.[
+																	`F1.${s.side}`
+																] === opt.code
+																	? 'border-[#1a6fd4] bg-[#eef5ff]'
+																	: 'border-transparent hover:bg-[#f5f7fa]'
+															"
+															@click="
+																selectDropdownProfile(
+																	'frame',
+																	`F1.${s.side}`,
+																	opt.code
+																)
+															"
+														>
+															<div
+																class="flex size-[32px] shrink-0 items-center justify-center overflow-hidden rounded-[3px] border border-[#e2e8f0] bg-[#f8fafc] p-0.5"
+															>
+																<svg
+																	v-if="opt.svg"
+																	xmlns="http://www.w3.org/2000/svg"
+																	:viewBox="opt.viewBox"
+																	class="block h-full w-full"
+																	preserveAspectRatio="xMidYMid meet"
+																>
+																	<g
+																		:transform="
+																			opt.transform ||
+																			undefined
+																		"
+																	>
+																		<path
+																			:d="opt.svg"
+																			fill="#CBD5E1"
+																			stroke="#334155"
+																			stroke-width="1.5"
+																			fill-rule="evenodd"
+																			vector-effect="non-scaling-stroke"
+																		/>
+																	</g>
+																</svg>
+																<span
+																	v-else
+																	class="font-mono text-[8.5px] font-semibold text-[#64748b]"
+																	>{{ opt.code }}</span
+																>
+															</div>
+															<div class="min-w-0 flex-1">
+																<div
+																	class="truncate text-[12px] font-semibold text-[#14171c]"
+																>
+																	{{ opt.title }}
+																</div>
+																<div
+																	class="truncate font-mono text-[10px] text-[#5b6472]"
+																>
+																	{{ opt.subtitle || opt.code }}
+																</div>
+															</div>
+														</button>
+													</div>
+													<div
+														v-if="isFrameSideOverridden(s.side)"
+														class="flex justify-end pt-0.5"
+													>
+														<button
+															type="button"
+															class="text-[11.5px] font-medium text-red-600 hover:underline"
+															@click="resetFrameSideOverride(s.side)"
+														>
+															Reset to rule
+														</button>
+													</div>
+												</div>
+											</SmoothCollapse>
+										</div>
+									</div>
+
+									<div data-testid="series-sub-frame" :style="subPanelStyle">
 										<div
 											style="
 												display: flex;
-												align-items: center;
-												justify-content: space-between;
+												flex-direction: column;
 												gap: 4px;
+												font-size: 11px;
 											"
 										>
-											<span style="color: #5b6472">Face width</span>
-											<span
+											<div
 												style="
-													font-family: 'JetBrains Mono', monospace;
-													font-weight: 500;
-													white-space: nowrap;
+													display: grid;
+													grid-template-columns: repeat(
+														2,
+														minmax(0, 1fr)
+													);
+													gap: 6px 10px;
 												"
-												>{{ effectiveFrameFace }} mm</span
 											>
+												<div
+													style="
+														display: flex;
+														align-items: center;
+														justify-content: space-between;
+														gap: 4px;
+													"
+												>
+													<span style="color: #5b6472">Face width</span>
+													<span
+														style="
+															font-family: 'JetBrains Mono',
+																monospace;
+															font-weight: 500;
+															white-space: nowrap;
+														"
+														>{{ effectiveFrameFace }} mm</span
+													>
+												</div>
+												<div
+													style="
+														display: flex;
+														align-items: center;
+														justify-content: space-between;
+														gap: 4px;
+													"
+												>
+													<span style="color: #5b6472">Cut</span>
+													<span
+														style="
+															font-family: 'JetBrains Mono',
+																monospace;
+															font-weight: 500;
+															white-space: nowrap;
+														"
+													>
+														{{
+															Array.isArray(frameMember?.angles)
+																? frameMember.angles
+																		.map(
+																			(a, idx) =>
+																				`${
+																					idx === 1 &&
+																					Number(a) ===
+																						45
+																						? 135
+																						: idx ===
+																								0 &&
+																						  Number(
+																								a
+																						  ) === 135
+																						? 45
+																						: a
+																				}°`
+																		)
+																		.join(" / ")
+																: "45° / 135°"
+														}}
+													</span>
+												</div>
+											</div>
+											<div
+												style="
+													display: flex;
+													align-items: center;
+													justify-content: space-between;
+													gap: 8px;
+												"
+											>
+												<span
+													style="color: #5b6472; white-space: nowrap"
+													>{{
+														frameConfig === "4-side"
+															? "Head & Sill"
+															: "Head"
+													}}</span
+												>
+												<span
+													style="
+														font-family: 'JetBrains Mono', monospace;
+														font-weight: 500;
+														white-space: nowrap;
+													"
+												>
+													{{ frameConfig === "4-side" ? "2" : "1" }} ×
+													{{ store.design.width }} mm
+												</span>
+											</div>
+											<div
+												v-if="frameConfig === '3-side-threshold'"
+												style="
+													display: flex;
+													align-items: center;
+													justify-content: space-between;
+													gap: 8px;
+												"
+											>
+												<span style="color: #5b6472; white-space: nowrap"
+													>Threshold sill</span
+												>
+												<span
+													style="
+														font-family: 'JetBrains Mono', monospace;
+														font-weight: 500;
+														white-space: nowrap;
+													"
+													>1 × {{ store.design.width }} mm</span
+												>
+											</div>
+											<div
+												style="
+													display: flex;
+													align-items: center;
+													justify-content: space-between;
+													gap: 8px;
+												"
+											>
+												<span style="color: #5b6472; white-space: nowrap"
+													>Jambs</span
+												>
+												<span
+													style="
+														font-family: 'JetBrains Mono', monospace;
+														font-weight: 500;
+														white-space: nowrap;
+													"
+													>2 × {{ store.design.height }} mm</span
+												>
+											</div>
+										</div>
+									</div>
+								</template>
+
+								<!-- Sub-panel: Glass (Unified Single Selector + Square Apply-To + Auto Bead & Gasket by Frame & Glass Thickness) -->
+								<div
+									v-else-if="row.key === 'glass' && activeGlassCell"
+									data-testid="series-sub-glass"
+									:style="subPanelStyle"
+								>
+									<div
+										v-if="glazeItemType === 'Glass'"
+										class="relative space-y-1"
+									>
+										<div class="flex items-center justify-between gap-2">
+											<label
+												class="block text-[12.5px] font-medium text-[#2b2f36]"
+												>Item name
+												<span class="text-red-500">*</span></label
+											>
+											<button
+												type="button"
+												data-testid="global-glass-button"
+												class="truncate text-[11.5px] font-medium text-[#1a6fd4] hover:underline"
+												@click="openGlassPicker()"
+											>
+												Browse catalog ({{ glassDisplayText }})
+											</button>
+										</div>
+										<button
+											type="button"
+											aria-label="Glazing item name"
+											data-testid="glaze-item-name-btn"
+											class="flex h-[38px] w-full items-center justify-between gap-2 rounded-[4px] border border-[#cfd4da] bg-white px-2.5 text-left text-[13px] text-[#2b2f36] transition hover:border-[#9ca3af] focus:border-[#1a6fd4] focus:outline-none"
+											@click="
+												openGlazeDropdown =
+													openGlazeDropdown === 'glass' ? null : 'glass'
+											"
+										>
+											<span class="min-w-0 flex-1 truncate">{{
+												formatGlassName(activeGlassCell.node.glass)
+											}}</span>
+											<span
+												class="lucide-chevron-down size-3.5 shrink-0 text-[#5b6472]"
+												aria-hidden="true"
+											/>
+										</button>
+										<div
+											v-if="openGlazeDropdown === 'glass'"
+											data-testid="glaze-item-name-menu"
+											class="eva-dropdown-reveal absolute left-0 right-0 z-50 mt-1 max-h-[220px] w-full overflow-y-auto rounded-[6px] border border-[#d1d5db] bg-white p-1 shadow-[0_8px_20px_rgba(15,23,42,0.12)]"
+										>
+											<button
+												v-for="g in filteredGlassList"
+												:key="g.name"
+												type="button"
+												class="flex w-full items-start justify-between gap-2 rounded-[4px] px-2.5 py-1.5 text-left text-[12.5px] leading-snug transition"
+												:class="
+													activeGlassCell.node.glass === g.name
+														? 'bg-[#eef5ff] font-medium text-[#1a6fd4]'
+														: 'text-[#1f2937] hover:bg-[#f3f4f6]'
+												"
+												@click="
+													openGlazeDropdown = null;
+													applyGlassToTargets(g.name);
+												"
+											>
+												<span class="min-w-0 flex-1 break-words"
+													>{{ g.glass_name || g.name
+													}}{{
+														g.thickness_mm
+															? ` (${g.thickness_mm} mm)`
+															: ""
+													}}</span
+												>
+											</button>
+											<div
+												v-if="!filteredGlassList.length"
+												class="px-2.5 py-2 text-[12px] text-[#6b7280]"
+											>
+												{{ formatGlassName(activeGlassCell.node.glass) }}
+											</div>
+										</div>
+									</div>
+									<div v-else class="relative space-y-1">
+										<label
+											class="block text-[12.5px] font-medium text-[#2b2f36]"
+											>Panel item <span class="text-red-500">*</span></label
+										>
+										<button
+											type="button"
+											aria-label="Panel item name"
+											data-testid="panel-item-name-btn"
+											class="flex h-[38px] w-full items-center justify-between gap-2 rounded-[4px] border border-[#cfd4da] bg-white px-2.5 text-left text-[13px] text-[#2b2f36] transition hover:border-[#9ca3af] focus:border-[#1a6fd4] focus:outline-none"
+											@click="
+												openGlazeDropdown =
+													openGlazeDropdown === 'panel' ? null : 'panel'
+											"
+										>
+											<span class="min-w-0 flex-1 truncate">{{
+												activeGlassCell.node.panelItem || PANEL_ITEMS[0]
+											}}</span>
+											<span
+												class="lucide-chevron-down size-3.5 shrink-0 text-[#5b6472]"
+												aria-hidden="true"
+											/>
+										</button>
+										<div
+											v-if="openGlazeDropdown === 'panel'"
+											data-testid="panel-item-name-menu"
+											class="eva-dropdown-reveal absolute left-0 right-0 z-50 mt-1 max-h-[220px] w-full overflow-y-auto rounded-[6px] border border-[#d1d5db] bg-white p-1 shadow-[0_8px_20px_rgba(15,23,42,0.12)]"
+										>
+											<button
+												v-for="p in PANEL_ITEMS"
+												:key="p"
+												type="button"
+												class="flex w-full items-start rounded-[4px] px-2.5 py-1.5 text-left text-[12.5px] leading-snug transition"
+												:class="
+													(activeGlassCell.node.panelItem ||
+														PANEL_ITEMS[0]) === p
+														? 'bg-[#eef5ff] font-medium text-[#1a6fd4]'
+														: 'text-[#1f2937] hover:bg-[#f3f4f6]'
+												"
+												@click="
+													openGlazeDropdown = null;
+													applyPanelToTargets(p);
+												"
+											>
+												<span class="break-words">{{ p }}</span>
+											</button>
+										</div>
+									</div>
+									<div v-if="glassCells.length > 1" class="space-y-1.5">
+										<div class="text-[12.5px] font-medium text-[#2b2f36]">
+											Apply to
 										</div>
 										<div
 											style="
 												display: flex;
+												flex-wrap: wrap;
 												align-items: center;
-												justify-content: space-between;
-												gap: 4px;
+												gap: 6px;
 											"
 										>
-											<span style="color: #5b6472">Cut</span>
-											<span
-												style="
-													font-family: 'JetBrains Mono', monospace;
-													font-weight: 500;
-													white-space: nowrap;
-												"
+											<button
+												type="button"
+												:style="{
+													...pillStyle(
+														!selectedGlassCell &&
+															glazeTargets.length ===
+																glassCells.length
+													),
+													minWidth: '46px',
+													height: '42px',
+													fontSize: '12.5px',
+												}"
+												@click="toggleGlazeAll"
 											>
+												All
+											</button>
+											<button
+												v-for="(cell, idx) in glassCells"
+												:key="cell.path"
+												type="button"
+												:style="{
+													...pillStyle(
+														glazeTargets.includes(cell.path) ||
+															selectedGlassCell?.path === cell.path
+													),
+													minWidth: '46px',
+													height: '42px',
+													fontSize: '12.5px',
+												}"
+												@click="toggleGlazeCell(cell.path)"
+											>
+												G{{ idx + 1 }}
+											</button>
+										</div>
+									</div>
+									<div
+										data-testid="auto-bead-gasket-preview"
+										class="rounded-[4px] border border-[#e3e7ee] bg-[#f7f8fa] p-2.5 text-[11.5px] leading-relaxed text-[#374151]"
+									>
+										<div
+											class="mb-1 text-[10.5px] font-semibold uppercase tracking-wide text-[#6b7280]"
+										>
+											Auto Beading &amp; Gaskets ({{
+												autoBeadGasketPreview.frameDepth
+											}}
+											frame ·
+											{{ autoBeadGasketPreview.glassThickness }} glazing)
+										</div>
+										<div>
+											<span class="font-semibold text-[#1f2937]"
+												>Bead 1:</span
+											>
+											{{ autoBeadGasketPreview.bead }}
+										</div>
+										<div>
+											<span class="font-semibold text-[#1f2937]"
+												>Bead Gasket 1:</span
+											>
+											{{ autoBeadGasketPreview.beadGasket }}
+										</div>
+										<div>
+											<span class="font-semibold text-[#1f2937]"
+												>Frame Gasket:</span
+											>
+											{{ autoBeadGasketPreview.frameGasket }}
+										</div>
+									</div>
+									<div
+										class="space-y-1.5 border-t border-[#e6e8ec] pt-2 text-[12px]"
+									>
+										<div class="flex items-center justify-between">
+											<span class="text-[#5b6472]"
+												>{{ activeGlassDims.label }} width</span
+											>
+											<span class="font-mono font-medium">{{
+												activeGlassDims.w
+											}}</span>
+										</div>
+										<div class="flex items-center justify-between">
+											<span class="text-[#5b6472]"
+												>{{ activeGlassDims.label }} height</span
+											>
+											<span class="font-mono font-medium">{{
+												activeGlassDims.h
+											}}</span>
+										</div>
+										<div class="flex items-center justify-between">
+											<span class="text-[#5b6472]"
+												>{{ activeGlassDims.label }} cut
+											</span>
+											<span class="font-mono font-medium">{{
+												activeGlassDims.cut
+											}}</span>
+										</div>
+									</div>
+								</div>
+
+								<!-- Sub-panel: Sash (Strictly ONE Field Per Row + Exact Prototype Fields) -->
+								<div
+									v-else-if="
+										row.key === 'sash' &&
+										activeSashCell &&
+										activeSashCell.node.type === 'sash'
+									"
+									data-testid="series-sub-sash"
+									:style="subPanelStyle"
+								>
+									<div
+										style="
+											display: flex;
+											flex-wrap: wrap;
+											align-items: center;
+											justify-content: space-between;
+											gap: 6px;
+										"
+									>
+										<div
+											v-if="sashCells.length > 1"
+											style="display: flex; flex-wrap: wrap; gap: 4px"
+										>
+											<button
+												v-for="cell in sashCells"
+												:key="cell.path"
+												type="button"
+												:style="
+													pillStyle(activeSashCell.path === cell.path)
+												"
+												@click="store.select(cell.path)"
+											>
+												{{ cellLabel(cell.path) }}
+											</button>
+										</div>
+										<span
+											v-else
+											style="
+												font-family: 'JetBrains Mono', monospace;
+												font-size: 11px;
+												color: #1b5fb8;
+												background: #e8f0fc;
+												border-radius: 4px;
+												padding: 2px 6px;
+											"
+										>
+											{{ cellLabel(activeSashCell.path) }}
+										</span>
+									</div>
+
+									<!-- Sliding Panel Controls (when active sash is a sliding track leaf) -->
+									<template v-if="activeSashCell.node.isSliding">
+										<div
+											class="flex items-center justify-between rounded-[7px] border border-[#e2e8f0] bg-[#f8fafc] px-3 py-2 text-[12px]"
+										>
+											<span class="font-medium text-[#475569]"
+												>Sliding Track</span
+											>
+											<span class="font-mono font-semibold text-[#1a6fd4]">
+												Track
+												{{ (activeSashCell.node.trackIdx ?? 0) + 1 }} of
+												{{ activeSashCell.node.trackCount ?? 2 }}
+											</span>
+										</div>
+										<div>
+											<Select
+												label="Panel type"
+												aria-label="Panel type"
+												variant="outline"
+												side="bottom"
+												align="start"
+												:offset="5"
+												class="w-full"
+												:options="SLIDE_MODE_OPTIONS"
+												:model-value="
+													activeSashCell.node.slideFixed
+														? 'fixed'
+														: 'sliding'
+												"
+												@update:model-value="
+													patchCell(activeSashCell.path, {
+														slideFixed: $event === 'fixed',
+														lock:
+															$event === 'fixed'
+																? 'none'
+																: activeSashCell.node.lock &&
+																  activeSashCell.node.lock !==
+																		'none'
+																? activeSashCell.node.lock
+																: 'singlepoint',
+													})
+												"
+											/>
+										</div>
+										<div v-if="!activeSashCell.node.slideFixed">
+											<Select
+												label="Slide direction"
+												aria-label="Slide direction"
+												variant="outline"
+												side="bottom"
+												align="start"
+												:offset="5"
+												class="w-full"
+												:options="SLIDE_DIR_OPTIONS"
+												:model-value="
+													activeSashCell.node.slideDir ?? 'right'
+												"
+												@update:model-value="
+													patchCell(activeSashCell.path, {
+														slideDir:
+															$event === 'left' ? 'left' : 'right',
+													})
+												"
+											/>
+										</div>
+										<div v-if="!activeSashCell.node.slideFixed">
+											<Select
+												label="Glass Sash Locking"
+												aria-label="Glass Sash Locking"
+												variant="outline"
+												side="bottom"
+												align="start"
+												:offset="5"
+												class="w-full"
+												:options="LOCKS"
+												:model-value="
+													activeSashCell.node.lock ?? 'singlepoint'
+												"
+												@update:model-value="
+													patchCell(activeSashCell.path, {
+														lock: String($event ?? 'singlepoint'),
+													})
+												"
+											/>
+										</div>
+										<div v-if="!activeSashCell.node.slideFixed">
+											<Select
+												label="Handle"
+												aria-label="Handle"
+												variant="outline"
+												side="bottom"
+												align="start"
+												:offset="5"
+												class="w-full"
+												:options="HANDLES"
+												:model-value="activeSashCell.node.handle ?? NONE"
+												@update:model-value="
+													patchCell(activeSashCell.path, {
+														handle: optStr<'multipoint' | 'single'>(
+															$event
+														),
+													})
+												"
+											/>
+										</div>
+										<div>
+											<Select
+												label="Fly mesh"
+												aria-label="Fly mesh"
+												variant="outline"
+												side="bottom"
+												align="start"
+												:offset="5"
+												class="w-full"
+												:options="meshOptions"
+												:model-value="flagValue(activeSashCell.node.mesh)"
+												@update:model-value="
+													patchCell(activeSashCell.path, {
+														mesh: flagPatch($event),
+													})
+												"
+											/>
+										</div>
+									</template>
+									<template v-else>
+										<!-- 1. Sash configuration -->
+										<div>
+											<Select
+												label="Sash configuration"
+												aria-label="Sash configuration"
+												variant="outline"
+												side="bottom"
+												align="start"
+												:offset="5"
+												class="w-full"
+												:options="sashConfigOptions"
+												:model-value="
+													activeSashCell.node.sashConfig ?? 'window'
+												"
+												@update:model-value="
+													onChangeSashConfig(activeSashCell, $event)
+												"
+											/>
+										</div>
+
+										<!-- 2. Glass Sash Locking (Window) OR Handle & Hinges Toggle (Door) -->
+										<template v-if="activeSashCell.node.sashConfig === 'door'">
+											<div
+												class="flex items-center justify-between gap-3 rounded-[7px] border border-[#dce1e7] bg-[#f8fafc] px-3 py-2.5"
+											>
+												<div class="min-w-0">
+													<div
+														class="text-[12.5px] font-semibold text-[#1e293b]"
+													>
+														Handle &amp; Hinges
+													</div>
+													<div class="text-[11px] text-[#64748b]">
+														{{
+															activeSashCell.node.activeLeaf !==
+															false
+																? "Active · Handle & Hinges"
+																: "Passive · Hinges only"
+														}}
+													</div>
+												</div>
+												<button
+													type="button"
+													role="switch"
+													data-testid="door-leaf-role-toggle"
+													aria-label="Toggle active door handle and hinges"
+													:aria-checked="
+														activeSashCell.node.activeLeaf !== false
+													"
+													class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-[#1a6fd4]/30"
+													:class="
+														activeSashCell.node.activeLeaf !== false
+															? 'bg-[#1a6fd4]'
+															: 'bg-[#cbd5e1]'
+													"
+													@click="toggleDoorLeafRole(activeSashCell)"
+												>
+													<span
+														class="pointer-events-none inline-block size-5 transform rounded-full bg-white shadow-xs transition-transform"
+														:class="
+															activeSashCell.node.activeLeaf !==
+															false
+																? 'translate-x-5'
+																: 'translate-x-0'
+														"
+													/>
+												</button>
+											</div>
+										</template>
+										<div v-else>
+											<Select
+												label="Glass Sash Locking"
+												aria-label="Glass Sash Locking"
+												variant="outline"
+												side="bottom"
+												align="start"
+												:offset="5"
+												class="w-full"
+												:options="LOCKS"
+												:model-value="
+													activeSashCell.node.lock ?? 'multipoint'
+												"
+												@update:model-value="
+													patchCell(activeSashCell.path, {
+														lock: String($event ?? 'multipoint'),
+													})
+												"
+											/>
+										</div>
+
+										<!-- 3. Hinges And Friction Stay -->
+										<div>
+											<Select
+												label="Hinges And Friction Stay"
+												aria-label="Hinges And Friction Stay"
+												variant="outline"
+												side="bottom"
+												align="start"
+												:offset="5"
+												class="w-full"
+												:options="HINGE_STAY_OPTIONS"
+												:model-value="
+													normalizedHingeStay(activeSashCell.node)
+												"
+												@update:model-value="
+													onChangeHingeStay(activeSashCell, $event)
+												"
+											/>
+										</div>
+
+										<!-- 4. Hinge Side (1 per row) -->
+										<div>
+											<Select
+												label="Hinge"
+												aria-label="Hinge"
+												variant="outline"
+												side="bottom"
+												align="start"
+												:offset="5"
+												class="w-full"
+												:options="HINGES"
+												:model-value="activeSashCell.node.hinge ?? NONE"
+												@update:model-value="
+													patchCell(activeSashCell.path, {
+														hinge: optStr($event),
+													})
+												"
+											/>
+										</div>
+
+										<!-- 5. Opening (1 per row) -->
+										<div>
+											<Select
+												label="Opening"
+												aria-label="Opening"
+												variant="outline"
+												side="bottom"
+												align="start"
+												:offset="5"
+												class="w-full"
+												:options="OPENINGS"
+												:model-value="activeSashCell.node.opening ?? NONE"
+												@update:model-value="
+													patchCell(activeSashCell.path, {
+														opening: optStr($event),
+													})
+												"
+											/>
+										</div>
+
+										<!-- 6. Hinge type (1 per row) -->
+										<div>
+											<Select
+												label="Hinge type"
+												aria-label="Hinge type"
+												variant="outline"
+												side="bottom"
+												align="start"
+												:offset="5"
+												class="w-full"
+												:options="HINGE_TYPES"
+												:model-value="
+													activeSashCell.node.hinge_type ?? NONE
+												"
+												@update:model-value="
+													patchCell(activeSashCell.path, {
+														hinge_type: optStr<'friction' | 'butt'>(
+															$event
+														),
+													})
+												"
+											/>
+										</div>
+
+										<!-- 7. Hardware Caption + Door / Window Handle & Hinge Items -->
+										<template v-if="activeSashCell.node.sashConfig === 'door'">
+											<div
+												v-if="activeSashCell.node.activeLeaf !== false"
+												class="space-y-1"
+											>
+												<div
+													class="pt-0.5 text-[10.5px] font-semibold uppercase tracking-wider text-[#64748b]"
+												>
+													Casement Active Door Sash Handle Locking Set
+												</div>
+												<Select
+													aria-label="Door Handle Locking Set"
+													variant="outline"
+													side="bottom"
+													align="start"
+													:offset="5"
+													class="w-full"
+													:options="DOOR_HANDLE_SET_OPTIONS"
+													:model-value="
+														activeSashCell.node.handleItem ||
+														DOOR_HANDLE_SETS[0]
+													"
+													@update:model-value="
+														patchCell(activeSashCell.path, {
+															handleItem: String(
+																$event ?? DOOR_HANDLE_SETS[0]
+															),
+														})
+													"
+												/>
+											</div>
+											<div
+												v-else
+												class="rounded-[7px] border border-[#e2e8f0] bg-[#f8fafc] px-3 py-2 text-[12px] text-[#475569]"
+											>
+												Passive door leaf — no handle or lock set; hinges
+												only.
+											</div>
+											<div class="space-y-1">
+												<div
+													class="pt-0.5 text-[10.5px] font-semibold uppercase tracking-wider text-[#64748b]"
+												>
+													Side Hung Door Sash Hinge
+												</div>
+												<Select
+													aria-label="Door Hinge Item"
+													variant="outline"
+													side="bottom"
+													align="start"
+													:offset="5"
+													class="w-full"
+													:options="DOOR_HINGE_ITEM_OPTIONS"
+													:model-value="
+														activeSashCell.node.hingeItem ||
+														DOOR_HINGE_ITEMS[0]
+													"
+													@update:model-value="
+														patchCell(activeSashCell.path, {
+															hingeItem: String(
+																$event ?? DOOR_HINGE_ITEMS[0]
+															),
+														})
+													"
+												/>
+											</div>
+										</template>
+										<div
+											v-else
+											class="border-t border-[#eef2f6] pt-2 text-[10.5px] font-semibold uppercase tracking-wider text-[#64748b]"
+										>
+											CASEMENT WINDOW
+											{{
+												activeSashCell.node.lock === "singlepoint"
+													? "SINGLE"
+													: "MULTI"
+											}}
+											POINT LOCK
+										</div>
+
+										<!-- 8. Handle (1 per row) -->
+										<div>
+											<Select
+												label="Handle"
+												aria-label="Handle"
+												variant="outline"
+												side="bottom"
+												align="start"
+												:offset="5"
+												class="w-full"
+												:options="HANDLES"
+												:model-value="activeSashCell.node.handle ?? NONE"
+												@update:model-value="
+													patchCell(activeSashCell.path, {
+														handle: optStr<'multipoint' | 'single'>(
+															$event
+														),
+													})
+												"
+											/>
+										</div>
+
+										<!-- 9. Opening limiter (1 per row) -->
+										<div>
+											<Select
+												label="Opening limiter"
+												aria-label="Opening limiter"
+												variant="outline"
+												side="bottom"
+												align="start"
+												:offset="5"
+												class="w-full"
+												:options="limiterOptions"
+												:model-value="
+													flagValue(activeSashCell.node.limiter)
+												"
+												@update:model-value="
+													patchCell(activeSashCell.path, {
+														limiter: flagPatch($event),
+													})
+												"
+											/>
+										</div>
+
+										<!-- 10. Fly mesh (1 per row) -->
+										<div>
+											<Select
+												label="Fly mesh"
+												aria-label="Fly mesh"
+												variant="outline"
+												side="bottom"
+												align="start"
+												:offset="5"
+												class="w-full"
+												:options="meshOptions"
+												:model-value="flagValue(activeSashCell.node.mesh)"
+												@update:model-value="
+													patchCell(activeSashCell.path, {
+														mesh: flagPatch($event),
+													})
+												"
+											/>
+										</div>
+
+										<!-- 11. GHH (mm) (1 per row) -->
+										<div>
+											<label class="eva-field-label">GHH (mm)</label>
+											<div class="relative">
+												<input
+													type="number"
+													aria-label="GHH (mm)"
+													class="eva-field-input eva-unit-input !pr-11 font-mono tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+													:value="activeSashCell.node.ghh ?? ''"
+													@change="
+														patchCell(activeSashCell.path, {
+															ghh: optNum($event),
+														})
+													"
+												/>
+												<span
+													class="pointer-events-none select-none absolute top-1/2 right-3 -translate-y-1/2 font-mono text-[11px] font-medium text-[#94a3b8]"
+													>mm</span
+												>
+											</div>
+										</div>
+
+										<!-- 12. Allow sash equalization checkbox -->
+										<label
+											class="flex cursor-pointer items-center gap-2 pt-0.5 text-[13px] text-[#2b2f36]"
+										>
+											<input
+												type="checkbox"
+												:checked="
+													activeSashCell.node.allowEqualization !== false
+												"
+												class="size-4 accent-[#1a6fd4]"
+												@change="
+													patchCell(activeSashCell.path, {
+														allowEqualization: (
+															$event.target as HTMLInputElement
+														).checked,
+													})
+												"
+											/>
+											<span>Allow sash equalization</span>
+										</label>
+									</template>
+
+									<!-- Computed Engineering Summary (1 stat per row) -->
+									<div
+										class="space-y-1.5 border-t border-[#e6e8ec] pt-2 text-[12px]"
+									>
+										<div class="flex items-center justify-between">
+											<span class="text-[#5b6472]">Sash width</span>
+											<span class="font-mono font-medium">{{
+												activeSashDims.w
+											}}</span>
+										</div>
+										<div class="flex items-center justify-between">
+											<span class="text-[#5b6472]">Sash height</span>
+											<span class="font-mono font-medium">{{
+												activeSashDims.h
+											}}</span>
+										</div>
+										<div class="flex items-center justify-between">
+											<span class="text-[#5b6472]">Sash size</span>
+											<span class="font-mono font-medium">{{
+												activeSashDims.size
+											}}</span>
+										</div>
+										<div
+											v-if="!activeSashCell.node.isSliding"
+											class="flex items-center justify-between"
+										>
+											<span class="text-[#5b6472]">Hinges</span>
+											<span class="font-mono font-medium">{{
+												activeSashHingeCount
+											}}</span>
+										</div>
+									</div>
+								</div>
+
+								<!-- Sub-panel: Mullion or Transom Bar (1 per row + prototype drag hint) -->
+								<div
+									v-else-if="
+										(row.key === 'mullion' || row.key === 'transom') &&
+										activeBarMap[row.key]
+									"
+									:data-testid="`series-sub-${row.key}`"
+									:style="subPanelStyle"
+								>
+									<div
+										v-if="activeBarMap[row.key]!.bars.length > 1"
+										style="display: flex; flex-wrap: wrap; gap: 4px"
+									>
+										<button
+											v-for="b in activeBarMap[row.key]!.bars"
+											:key="b.id"
+											type="button"
+											:style="pillStyle(activeBarMap[row.key]!.bar.id === b.id)"
+											@click="store.select(b.id)"
+										>
+											{{ b.id }}
+										</button>
+									</div>
+									<div v-if="activeBarMap[row.key]!.split" class="space-y-2">
+										<FormControl
+											type="number"
+											:label="`${activeBarMap[row.key]!.bar.id} position (mm)`"
+											:model-value="activeBarMap[row.key]!.split!.at[activeBarMap[row.key]!.bar.index]"
+											@change="
+												moveSplitBar(
+													activeBarMap[row.key]!.bar.splitPath,
+													activeBarMap[row.key]!.bar.index,
+													$event
+												)
+											"
+										/>
+										<div>
+											<div
+												class="flex items-center justify-between font-mono text-[11px] text-gray-500"
+											>
+												<span>{{
+													row.key === "mullion"
+														? "Distance from Left"
+														: "Distance from Top"
+												}}</span>
+												<span>{{ activeBarMap[row.key]!.pct }}%</span>
+											</div>
+											<input
+												type="range"
+												min="10"
+												max="90"
+												:value="activeBarMap[row.key]!.pct"
+												class="h-1.5 w-full cursor-pointer appearance-none rounded-lg bg-gray-200 accent-[#1a6fd4]"
+												@input="
+													onSlideSplitBar(
+														activeBarMap[row.key]!.bar.splitPath,
+														activeBarMap[row.key]!.bar.index,
+														activeBarMap[row.key]!.bar.dir,
+														$event
+													)
+												"
+											/>
+										</div>
+									</div>
+									<div
+										class="rounded-[4px] border border-[#e3e7ee] bg-[#f7f8fa] px-3 py-2 text-[11.5px] text-[#4b5563]"
+									>
+										You can also drag
+										<b>{{ activeBarMap[row.key]!.bar.id }}</b> directly on the
+										canvas to reposition it.
+									</div>
+									<div
+										class="space-y-1.5 border-t border-[#e6e8ec] pt-2 text-[12px]"
+									>
+										<div class="flex items-center justify-between">
+											<span class="text-[#5b6472]">Cut length</span>
+											<span class="font-mono font-medium">{{
+												activeBarMap[row.key]!.cutLength
+											}}</span>
+										</div>
+										<div class="flex items-center justify-between">
+											<span class="text-[#5b6472]">Span</span>
+											<span class="font-mono font-medium"
+												>{{ activeBarMap[row.key]!.bar.length }} mm</span
+											>
+										</div>
+										<div class="flex items-center justify-between">
+											<span class="text-[#5b6472]">Face width</span>
+											<span class="font-mono font-medium"
+												>{{ activeBarMap[row.key]!.face }} mm</span
+											>
+										</div>
+										<div class="flex items-center justify-between">
+											<span class="text-[#5b6472]">Position</span>
+											<span class="font-mono font-medium">
 												{{
-													Array.isArray(frameMember?.angles)
-														? frameMember.angles
-																.map(
-																	(a) =>
-																		`${
-																			Number(a) === 135
-																				? 45
-																				: a
-																		}°`
-																)
-																.join(" / ")
-														: "45° / 45°"
+													activeBarMap[row.key]!.bar.dir === "v"
+														? activeBarMap[row.key]!.bar.x
+														: activeBarMap[row.key]!.bar.y
+												}}
+												mm
+											</span>
+										</div>
+										<div
+											v-if="activeBarMap[row.key]!.member?.profile"
+											class="flex items-center justify-between"
+										>
+											<span class="text-[#5b6472]">Profile</span>
+											<span class="font-mono font-medium">{{
+												activeBarMap[row.key]!.member!.profile
+											}}</span>
+										</div>
+										<div
+											v-if="activeBarMap[row.key]!.member?.angles"
+											class="flex items-center justify-between"
+										>
+											<span class="text-[#5b6472]">Cut angles</span>
+											<span class="font-mono font-medium">
+												{{
+													Array.isArray(
+														activeBarMap[row.key]!.member!.angles
+													)
+														? activeBarMap[
+																row.key
+														  ]!.member!.angles!.map(
+																(a, idx) =>
+																	`${
+																		idx === 1 &&
+																		Number(a) === 45
+																			? 135
+																			: idx === 0 &&
+																			  Number(a) === 135
+																			? 45
+																			: a
+																	}°`
+														  ).join(" / ")
+														: activeBarMap[row.key]!.member!.angles
 												}}
 											</span>
 										</div>
 									</div>
 									<div
-										style="
-											display: flex;
-											align-items: center;
-											justify-content: space-between;
-											gap: 8px;
-										"
+										class="flex justify-end border-t border-gray-200/70 pt-1.5"
 									>
-										<span style="color: #5b6472; white-space: nowrap">{{
-											frameConfig === "4-side" ? "Head & Sill" : "Head"
-										}}</span>
-										<span
-											style="
-												font-family: 'JetBrains Mono', monospace;
-												font-weight: 500;
-												white-space: nowrap;
+										<button
+											type="button"
+											class="text-xs font-medium text-red-600 hover:underline"
+											@click.prevent="
+												onRemoveSplitPath(
+													activeBarMap[row.key]!.bar.splitPath
+												)
 											"
 										>
-											{{ frameConfig === "4-side" ? "2" : "1" }} ×
-											{{ store.design.width }} mm
-										</span>
+											Remove split
+										</button>
+									</div>
+								</div>
+
+								<!-- Sub-panel: Bead (Prototype Automatic Rule + Top/Left/Bottom/Right breakdown + Frappe Controls) -->
+								<div
+									v-else-if="row.key === 'bead'"
+									data-testid="series-sub-bead"
+									:style="subPanelStyle"
+								>
+									<div
+										v-if="beadedCells.length > 1"
+										style="
+											display: flex;
+											flex-wrap: wrap;
+											align-items: center;
+											gap: 4px;
+										"
+									>
+										<button
+											type="button"
+											:style="pillStyle(!scopedBeadCell)"
+											@click="clearBeadCellScope"
+										>
+											All
+										</button>
+										<button
+											v-for="cell in beadedCells"
+											:key="cell.path"
+											type="button"
+											:style="pillStyle(scopedBeadCell?.path === cell.path)"
+											@click="store.select(`BEAD:${cell.path}`)"
+										>
+											G{{
+												Math.max(
+													1,
+													glassCells.findIndex(
+														(g) => g.path === cell.path
+													) + 1
+												)
+											}}
+										</button>
 									</div>
 									<div
-										v-if="frameConfig === '3-side-threshold'"
-										style="
-											display: flex;
-											align-items: center;
-											justify-content: space-between;
-											gap: 8px;
-										"
+										class="rounded-[4px] border border-[#e3e7ee] bg-[#f7f8fa] p-2.5 text-[11.5px] text-[#374151]"
 									>
-										<span style="color: #5b6472; white-space: nowrap"
-											>Threshold sill</span
+										<div
+											class="text-[10.5px] font-semibold uppercase tracking-wide text-[#6b7280]"
 										>
-										<span
-											style="
-												font-family: 'JetBrains Mono', monospace;
-												font-weight: 500;
-												white-space: nowrap;
-											"
-											>1 × {{ store.design.width }} mm</span
-										>
+											Automatic Rule Selection
+										</div>
+										Auto-selected from
+										<b>{{ activeGlassThicknessLabel }}</b> glazing in
+										<b>{{ store.seriesVersion || activeSeriesBrand }}</b
+										>.
 									</div>
 									<div
-										style="
-											display: flex;
-											align-items: center;
-											justify-content: space-between;
-											gap: 8px;
-										"
+										data-testid="bead-used-list"
+										class="rounded-[4px] border border-[#dce1e7] bg-white p-2.5 text-[11.5px] text-[#1e293b]"
 									>
-										<span style="color: #5b6472; white-space: nowrap"
-											>Jambs</span
+										<div
+											class="mb-1.5 text-[10.5px] font-semibold uppercase tracking-wide text-[#6b7280]"
 										>
+											Beads &amp; Gaskets Used
+										</div>
+										<div
+											v-if="beadUsageSummary.profiles.length"
+											class="space-y-1"
+										>
+											<div
+												v-for="bp in beadUsageSummary.profiles"
+												:key="`${bp.role}-${bp.code}`"
+												class="flex items-start justify-between gap-2 rounded bg-[#f8fafc] px-2 py-1"
+											>
+												<div class="min-w-0">
+													<div
+														class="truncate font-semibold text-[#0f172a]"
+													>
+														{{ bp.title }}
+													</div>
+													<div class="text-[10.5px] text-[#64748b]">
+														{{ bp.role }} · {{ bp.code
+														}}<template v-if="bp.panelsText">
+															· {{ bp.panelsText }}</template
+														>
+													</div>
+												</div>
+												<span
+													class="shrink-0 font-mono text-[10.5px] text-[#475569]"
+													>{{ bp.qty }} pcs</span
+												>
+											</div>
+										</div>
+										<div v-else class="text-[#334155]">
+											<span class="font-medium">Bead:</span>
+											{{ autoBeadGasketPreview.bead }}
+										</div>
+										<div
+											class="mt-1.5 space-y-0.5 border-t border-[#eef1f5] pt-1.5 text-[11px]"
+										>
+											<div>
+												<span class="text-[#6b7280]">Bead Gasket:</span>
+												<span class="font-medium text-[#1f2937]">{{
+													autoBeadGasketPreview.beadGasket
+												}}</span>
+											</div>
+											<div>
+												<span class="text-[#6b7280]">Frame Gasket:</span>
+												<span class="font-medium text-[#1f2937]">{{
+													autoBeadGasketPreview.frameGasket
+												}}</span>
+											</div>
+										</div>
+									</div>
+									<div class="flex flex-col gap-1.5">
+										<div
+											v-for="side in (['Top', 'Left', 'Bottom', 'Right'] as const)"
+											:key="side"
+											class="overflow-hidden rounded-[4px]"
+										>
+											<button
+												type="button"
+												class="flex h-[36px] w-full items-center justify-between px-3 text-left text-[12.5px] font-semibold transition"
+												:class="
+													openBeadSide === side
+														? 'bg-[#e6effb] text-[#1a6fd4]'
+														: 'bg-[#f0f1f3] text-[#2b2f36] hover:bg-[#e7e9ed]'
+												"
+												@click="
+													openBeadSide =
+														openBeadSide === side ? null : side
+												"
+											>
+												<span>{{ side }}</span>
+												<span class="text-xs">{{
+													openBeadSide === side ? "∧" : "∨"
+												}}</span>
+											</button>
+											<SmoothCollapse
+												:open="openBeadSide === side"
+												:animate="flyoutInnerAnimate"
+											>
+												<div
+													class="space-y-1 border border-t-0 border-[#e5e7eb] bg-white p-2.5 text-[11.5px]"
+												>
+													<div>
+														<span class="text-[#6b7280]">Bead 1:</span>
+														<span class="font-medium text-[#1f2937]">{{
+															autoBeadGasketPreview.bead
+														}}</span>
+													</div>
+													<div>
+														<span class="text-[#6b7280]"
+															>Bead Gasket 1:</span
+														>
+														<span class="font-medium text-[#1f2937]">{{
+															autoBeadGasketPreview.beadGasket
+														}}</span>
+													</div>
+													<div>
+														<span class="text-[#6b7280]"
+															>Frame Gasket:</span
+														>
+														<span class="font-medium text-[#1f2937]">{{
+															autoBeadGasketPreview.frameGasket
+														}}</span>
+													</div>
+												</div>
+											</SmoothCollapse>
+										</div>
+									</div>
+								</div>
+
+								<!-- Sub-panel: Louver -->
+								<div
+									v-else-if="
+										row.key === 'louver' &&
+										activeLouverCell &&
+										activeLouverCell.node.type === 'louver'
+									"
+									data-testid="series-sub-louver"
+									:style="subPanelStyle"
+								>
+									<div class="flex items-center justify-between">
+										<span class="text-xs font-semibold text-gray-800"
+											>Louver · {{ cellLabel(activeLouverCell.path) }}</span
+										>
+										<div
+											v-if="louverCells.length > 1"
+											style="display: flex; flex-wrap: wrap; gap: 4px"
+										>
+											<button
+												v-for="cell in louverCells"
+												:key="cell.path"
+												type="button"
+												:style="
+													pillStyle(activeLouverCell.path === cell.path)
+												"
+												@click="store.select(cell.path)"
+											>
+												{{ cellLabel(cell.path) }}
+											</button>
+										</div>
+									</div>
+									<FormControl
+										type="number"
+										label="Blades"
+										min="1"
+										:model-value="activeLouverCell.node.blades"
+										@change="
+											patchCell(activeLouverCell.path, {
+												blades: num($event),
+											})
+										"
+									/>
+									<FormControl
+										type="number"
+										label="Blade width (mm)"
+										min="1"
+										step="1"
+										data-testid="louver-blade-width"
+										:model-value="
+											activeLouverCell.node.bladeWidth ??
+											DEFAULT_LOUVER_WIDTH
+										"
+										@change="
+											num($event) > 0 &&
+												Number.isFinite(num($event)) &&
+												patchCell(activeLouverCell.path, {
+													bladeWidth: num($event),
+												})
+										"
+									/>
+									<div class="space-y-1.5">
+										<span class="text-xs text-gray-600">Blade material</span>
+										<div
+											class="grid grid-cols-2 gap-1 rounded-lg bg-gray-100 p-1"
+											role="group"
+											aria-label="Blade material"
+										>
+											<button
+												v-for="material in (['metal', 'glass'] as const)"
+												:key="material"
+												type="button"
+												:aria-pressed="
+													(activeLouverCell.node.bladeMaterial ??
+														'metal') === material
+												"
+												:style="
+													(activeLouverCell.node.bladeMaterial ??
+														'metal') === material
+														? activeSegmentStyle
+														: inactiveSegmentStyle
+												"
+												@click="
+													patchCell(activeLouverCell.path, {
+														bladeMaterial: material,
+													})
+												"
+											>
+												{{ material === "metal" ? "Metal" : "Glass" }}
+											</button>
+										</div>
+									</div>
+								</div>
+
+								<!-- Sub-panel: Steel Exhaust Fan Cut -->
+								<div
+									v-else-if="row.key === 'fan' && activeFanCell"
+									data-testid="exhaust-cut-controls"
+									:style="subPanelStyle"
+								>
+									<div
+										class="flex items-center justify-between text-xs text-blue-700"
+									>
 										<span
-											style="
-												font-family: 'JetBrains Mono', monospace;
-												font-weight: 500;
-												white-space: nowrap;
-											"
-											>2 × {{ store.design.height }} mm</span
+											>Exhaust fan cut ·
+											{{ cellLabel(activeFanCell.path) }}</span
+										>
+										<button
+											type="button"
+											@click="patchCell(activeFanCell.path, { fan: false })"
+										>
+											Remove cut
+										</button>
+									</div>
+									<div class="flex items-center justify-between text-xs">
+										<span style="color: #5b6472">Material</span>
+										<span
+											data-testid="steel-infill"
+											class="font-medium text-gray-900"
+											>Steel sheet</span
 										>
 									</div>
+									<FormControl
+										type="number"
+										label="Steel thickness (mm)"
+										:model-value="steelThickness(activeFanCell.node)"
+										@change="
+											patchCell(activeFanCell.path, {
+												steelThickness: num($event),
+											})
+										"
+									/>
+									<p
+										v-if="
+											activeFanCell.node.steelThickness !== undefined &&
+											(!Number.isFinite(activeFanCell.node.steelThickness) ||
+												activeFanCell.node.steelThickness <= 0)
+										"
+										class="text-xs text-red-600"
+										role="alert"
+									>
+										Enter a positive sheet thickness.
+									</p>
+									<FormControl
+										type="number"
+										label="Cut diameter (mm)"
+										:model-value="activeFanDims.diameter"
+										@change="
+											patchCellFanCut(activeFanCell, 'diameter', num($event))
+										"
+									/>
+									<FormControl
+										type="number"
+										label="Centre from panel left (mm)"
+										:model-value="activeFanDims.centerX"
+										@change="
+											patchCellFanCut(activeFanCell, 'centerX', num($event))
+										"
+									/>
+									<FormControl
+										type="number"
+										label="Centre from panel top (mm)"
+										:model-value="activeFanDims.centerY"
+										@change="
+											patchCellFanCut(activeFanCell, 'centerY', num($event))
+										"
+									/>
+									<p
+										v-if="activeFanDims.invalid"
+										class="text-xs text-red-600"
+										role="alert"
+									>
+										Enter a positive diameter and keep the entire cut inside
+										the panel.
+									</p>
+								</div>
+
+								<!-- Sub-panel: Grill -->
+								<div
+									v-else-if="
+										row.key === 'grill' &&
+										activeGrillCell &&
+										activeGrillCell.node.grill
+									"
+									data-testid="grill-controls"
+									:style="subPanelStyle"
+								>
+									<div class="flex items-center justify-between text-xs">
+										<strong
+											>Grill · {{ cellLabel(activeGrillCell.path) }}</strong
+										>
+										<button
+											class="text-xs text-red-600"
+											@click="
+												patchCell(activeGrillCell.path, {
+													grill: undefined,
+												})
+											"
+										>
+											Remove grill
+										</button>
+									</div>
+									<FormControl
+										v-for="field in grillFields"
+										:key="field.key"
+										type="number"
+										:label="field.label"
+										:model-value="
+											grillConfig(activeGrillCell.node.grill)[field.key]
+										"
+										@change="
+											patchCellGrill(activeGrillCell, field.key, num($event))
+										"
+									/>
+									<p class="text-xs text-gray-500">
+										Depth is measured from the section datum. Negative values
+										place the grill toward the inside.
+									</p>
 								</div>
 							</div>
 						</template>
 
-						<!-- Sub-panel: Glass (Unified Single Selector + Square Apply-To + Auto Bead & Gasket by Frame & Glass Thickness) -->
+						<!-- Fallback Bead & Gasket Details when opening Bead on designs without fixed/door beading (e.g. Casement Window Sashes) -->
 						<div
-							v-else-if="row.key === 'glass' && activeGlassCell"
-							data-testid="series-sub-glass"
-							:style="subPanelStyle"
-						>
-							<div v-if="glazeItemType === 'Glass'" class="space-y-1">
-								<div class="flex items-center justify-between">
-									<label class="block text-[12.5px] font-medium text-[#2b2f36]"
-										>Item name <span class="text-red-500">*</span></label
-									>
-									<button
-										type="button"
-										data-testid="global-glass-button"
-										class="text-[11.5px] font-medium text-[#1a6fd4] hover:underline"
-										@click="openGlassPicker()"
-									>
-										Browse catalog ({{ glassDisplayText }})
-									</button>
-								</div>
-								<select
-									aria-label="Glazing item name"
-									class="h-[38px] w-full rounded-[3px] border border-[#cfd4da] bg-white px-2.5 text-[13px] text-[#2b2f36] focus:border-[#1a6fd4] focus:outline-none"
-									:value="activeGlassCell.node.glass"
-									@change="
-										applyGlassToTargets(
-											($event.target as HTMLSelectElement).value
-										)
-									"
-								>
-									<option
-										v-for="g in filteredGlassList"
-										:key="g.name"
-										:value="g.name"
-									>
-										{{ g.glass_name || g.name
-										}}{{ g.thickness_mm ? ` (${g.thickness_mm} mm)` : "" }}
-									</option>
-									<option
-										v-if="!filteredGlassList.length"
-										:value="activeGlassCell.node.glass"
-									>
-										{{ formatGlassName(activeGlassCell.node.glass) }}
-									</option>
-								</select>
-							</div>
-							<div v-else class="space-y-1">
-								<label class="block text-[12.5px] font-medium text-[#2b2f36]"
-									>Panel item <span class="text-red-500">*</span></label
-								>
-								<select
-									aria-label="Panel item name"
-									class="h-[38px] w-full rounded-[3px] border border-[#cfd4da] bg-white px-2.5 text-[13px] text-[#2b2f36] focus:border-[#1a6fd4] focus:outline-none"
-									:value="activeGlassCell.node.panelItem || PANEL_ITEMS[0]"
-									@change="
-										applyPanelToTargets(
-											($event.target as HTMLSelectElement).value
-										)
-									"
-								>
-									<option v-for="p in PANEL_ITEMS" :key="p" :value="p">
-										{{ p }}
-									</option>
-								</select>
-							</div>
-							<div v-if="glassCells.length > 1" class="space-y-1.5">
-								<div class="text-[12.5px] font-medium text-[#2b2f36]">
-									Apply to
-								</div>
-								<div
-									style="
-										display: flex;
-										flex-wrap: wrap;
-										align-items: center;
-										gap: 6px;
-									"
-								>
-									<button
-										type="button"
-										:style="{
-											...pillStyle(
-												!selectedGlassCell &&
-													glazeTargets.length === glassCells.length
-											),
-											minWidth: '46px',
-											height: '42px',
-											fontSize: '12.5px',
-										}"
-										@click="toggleGlazeAll"
-									>
-										All
-									</button>
-									<button
-										v-for="(cell, idx) in glassCells"
-										:key="cell.path"
-										type="button"
-										:style="{
-											...pillStyle(
-												glazeTargets.includes(cell.path) ||
-													selectedGlassCell?.path === cell.path
-											),
-											minWidth: '46px',
-											height: '42px',
-											fontSize: '12.5px',
-										}"
-										@click="toggleGlazeCell(cell.path)"
-									>
-										G{{ idx + 1 }}
-									</button>
-								</div>
-							</div>
-							<div
-								data-testid="auto-bead-gasket-preview"
-								class="rounded-[4px] border border-[#e3e7ee] bg-[#f7f8fa] p-2.5 text-[11.5px] leading-relaxed text-[#374151]"
-							>
-								<div
-									class="mb-1 text-[10.5px] font-semibold uppercase tracking-wide text-[#6b7280]"
-								>
-									Auto Beading &amp; Gaskets ({{
-										autoBeadGasketPreview.frameDepth
-									}}
-									frame · {{ autoBeadGasketPreview.glassThickness }} glazing)
-								</div>
-								<div>
-									<span class="font-semibold text-[#1f2937]">Bead 1:</span>
-									{{ autoBeadGasketPreview.bead }}
-								</div>
-								<div>
-									<span class="font-semibold text-[#1f2937]"
-										>Bead Gasket 1:</span
-									>
-									{{ autoBeadGasketPreview.beadGasket }}
-								</div>
-								<div>
-									<span class="font-semibold text-[#1f2937]">Frame Gasket:</span>
-									{{ autoBeadGasketPreview.frameGasket }}
-								</div>
-							</div>
-							<div class="space-y-1.5 border-t border-[#e6e8ec] pt-2 text-[12px]">
-								<div class="flex items-center justify-between">
-									<span class="text-[#5b6472]"
-										>{{ activeGlassDims.label }} width</span
-									>
-									<span class="font-mono font-medium">{{
-										activeGlassDims.w
-									}}</span>
-								</div>
-								<div class="flex items-center justify-between">
-									<span class="text-[#5b6472]"
-										>{{ activeGlassDims.label }} height</span
-									>
-									<span class="font-mono font-medium">{{
-										activeGlassDims.h
-									}}</span>
-								</div>
-								<div class="flex items-center justify-between">
-									<span class="text-[#5b6472]"
-										>{{ activeGlassDims.label }} cut
-									</span>
-									<span class="font-mono font-medium">{{
-										activeGlassDims.cut
-									}}</span>
-								</div>
-							</div>
-						</div>
-
-						<!-- Sub-panel: Sash (Strictly ONE Field Per Row + Exact Prototype Fields) -->
-						<div
-							v-else-if="
-								row.key === 'sash' &&
-								activeSashCell &&
-								activeSashCell.node.type === 'sash'
+							v-show="
+								flyoutKey === 'bead' &&
+								!seriesProfileRows.some((r) => r.key === 'bead')
 							"
-							data-testid="series-sub-sash"
-							:style="subPanelStyle"
+							data-testid="bead-readonly-summary"
+							class="flex flex-col gap-3"
 						>
 							<div
-								style="
-									display: flex;
-									flex-wrap: wrap;
-									align-items: center;
-									justify-content: space-between;
-									gap: 6px;
-								"
+								class="rounded-[6px] border border-[#dce1e7] bg-[#f7f8fa] p-3 text-[12px] text-[#334155]"
 							>
 								<div
-									v-if="sashCells.length > 1"
-									style="display: flex; flex-wrap: wrap; gap: 4px"
+									class="mb-1 text-[10.5px] font-semibold uppercase tracking-wide text-[#64748b]"
 								>
-									<button
-										v-for="cell in sashCells"
-										:key="cell.path"
-										type="button"
-										:style="pillStyle(activeSashCell.path === cell.path)"
-										@click="store.select(cell.path)"
-									>
-										{{ cellLabel(cell.path) }}
-									</button>
+									Automatic Glazing Rule
 								</div>
-								<span
-									v-else
-									style="
-										font-family: 'JetBrains Mono', monospace;
-										font-size: 11px;
-										color: #1b5fb8;
-										background: #e8f0fc;
-										border-radius: 4px;
-										padding: 2px 6px;
-									"
-								>
-									{{ cellLabel(activeSashCell.path) }}
-								</span>
+								<p class="leading-relaxed">
+									Active design uses
+									<b>{{ activeGlassThicknessLabel }}</b> glazing in
+									<b>{{ store.seriesVersion || activeSeriesBrand }}</b
+									>. Window sashes glaze directly with sash gaskets (switch to a
+									Door-capable series or use Fixed panes to customize glazing
+									beads).
+								</p>
 							</div>
-
-							<!-- Sliding Panel Controls (when active sash is a sliding track leaf) -->
-							<template v-if="activeSashCell.node.isSliding">
+							<div
+								class="rounded-[6px] border border-[#dce1e7] bg-white p-3 text-[12px] text-[#1e293b]"
+							>
 								<div
-									class="flex items-center justify-between rounded-[7px] border border-[#e2e8f0] bg-[#f8fafc] px-3 py-2 text-[12px]"
+									class="mb-2 text-[10.5px] font-semibold uppercase tracking-wide text-[#64748b]"
 								>
-									<span class="font-medium text-[#475569]">Sliding Track</span>
-									<span class="font-mono font-semibold text-[#1a6fd4]">
-										Track {{ (activeSashCell.node.trackIdx ?? 0) + 1 }} of
-										{{ activeSashCell.node.trackCount ?? 2 }}
+									Beads &amp; Gaskets Used
+								</div>
+								<div
+									v-if="beadUsageSummary.profiles.length"
+									class="mb-2 space-y-1.5"
+								>
+									<div
+										v-for="bp in beadUsageSummary.profiles"
+										:key="`ro-${bp.role}-${bp.code}`"
+										class="flex items-start justify-between gap-2 rounded bg-[#f8fafc] px-2.5 py-1.5"
+									>
+										<div class="min-w-0">
+											<div class="truncate font-semibold text-[#0f172a]">
+												{{ bp.title }}
+											</div>
+											<div class="text-[11px] text-[#64748b]">
+												{{ bp.role }} · {{ bp.code }}
+											</div>
+										</div>
+										<span class="shrink-0 font-mono text-[11px] text-[#475569]"
+											>{{ bp.qty }} pcs</span
+										>
+									</div>
+								</div>
+								<div v-else class="mb-2 text-[12px] text-[#475569]">
+									<span class="text-[#64748b]">Bead:</span>
+									<span class="font-medium text-[#0f172a]">
+										None (Direct sash glazing)
 									</span>
 								</div>
-								<div>
-									<Select
-										label="Panel type"
-										aria-label="Panel type"
-										variant="outline"
-										side="bottom"
-										align="start"
-										:offset="5"
-										class="w-full"
-										:options="SLIDE_MODE_OPTIONS"
-										:model-value="
-											activeSashCell.node.slideFixed ? 'fixed' : 'sliding'
-										"
-										@update:model-value="
-											patchCell(activeSashCell.path, {
-												slideFixed: $event === 'fixed',
-												lock:
-													$event === 'fixed'
-														? 'none'
-														: activeSashCell.node.lock &&
-														  activeSashCell.node.lock !== 'none'
-														? activeSashCell.node.lock
-														: 'singlepoint',
-											})
-										"
-									/>
-								</div>
-								<div v-if="!activeSashCell.node.slideFixed">
-									<Select
-										label="Slide direction"
-										aria-label="Slide direction"
-										variant="outline"
-										side="bottom"
-										align="start"
-										:offset="5"
-										class="w-full"
-										:options="SLIDE_DIR_OPTIONS"
-										:model-value="activeSashCell.node.slideDir ?? 'right'"
-										@update:model-value="
-											patchCell(activeSashCell.path, {
-												slideDir: $event === 'left' ? 'left' : 'right',
-											})
-										"
-									/>
-								</div>
-								<div v-if="!activeSashCell.node.slideFixed">
-									<Select
-										label="Glass Sash Locking"
-										aria-label="Glass Sash Locking"
-										variant="outline"
-										side="bottom"
-										align="start"
-										:offset="5"
-										class="w-full"
-										:options="LOCKS"
-										:model-value="activeSashCell.node.lock ?? 'singlepoint'"
-										@update:model-value="
-											patchCell(activeSashCell.path, {
-												lock: String($event ?? 'singlepoint'),
-											})
-										"
-									/>
-								</div>
-								<div v-if="!activeSashCell.node.slideFixed">
-									<Select
-										label="Handle"
-										aria-label="Handle"
-										variant="outline"
-										side="bottom"
-										align="start"
-										:offset="5"
-										class="w-full"
-										:options="HANDLES"
-										:model-value="activeSashCell.node.handle ?? NONE"
-										@update:model-value="
-											patchCell(activeSashCell.path, {
-												handle: optStr<'multipoint' | 'single'>($event),
-											})
-										"
-									/>
-								</div>
-								<div>
-									<Select
-										label="Fly mesh"
-										aria-label="Fly mesh"
-										variant="outline"
-										side="bottom"
-										align="start"
-										:offset="5"
-										class="w-full"
-										:options="meshOptions"
-										:model-value="flagValue(activeSashCell.node.mesh)"
-										@update:model-value="
-											patchCell(activeSashCell.path, {
-												mesh: flagPatch($event),
-											})
-										"
-									/>
-								</div>
-							</template>
-							<template v-else>
-								<!-- 1. Sash configuration -->
-								<div>
-									<Select
-										label="Sash configuration"
-										aria-label="Sash configuration"
-										variant="outline"
-										side="bottom"
-										align="start"
-										:offset="5"
-										class="w-full"
-										:options="SASH_CONFIG_OPTIONS"
-										:model-value="activeSashCell.node.sashConfig ?? 'window'"
-										@update:model-value="
-											onChangeSashConfig(activeSashCell, $event)
-										"
-									/>
-								</div>
-
-								<!-- 2. Glass Sash Locking (Window) OR Leaf Role (Door) -->
-								<template v-if="activeSashCell.node.sashConfig === 'door'">
-									<div class="space-y-1.5">
-										<span class="block text-[12px] font-medium text-[#475569]"
-											>Leaf Role (Double Door Active/Passive)</span
-										>
-										<div
-											class="flex flex-col gap-1.5 text-[13px] text-[#0f172a]"
-										>
-											<label class="flex cursor-pointer items-center gap-2">
-												<input
-													type="radio"
-													name="eva-door-leaf"
-													:checked="
-														activeSashCell.node.activeLeaf !== false
-													"
-													class="accent-[#1a6fd4]"
-													@change="
-														patchCell(activeSashCell.path, {
-															activeLeaf: true,
-															handleItem:
-																activeSashCell.node.handleItem ||
-																'(H420) DOOR HANDLE SET',
-														})
-													"
-												/>
-												<span>Active (Handle)</span>
-											</label>
-											<label class="flex cursor-pointer items-center gap-2">
-												<input
-													type="radio"
-													name="eva-door-leaf"
-													:checked="
-														activeSashCell.node.activeLeaf === false
-													"
-													class="accent-[#1a6fd4]"
-													@change="
-														patchCell(activeSashCell.path, {
-															activeLeaf: false,
-															handleItem: undefined,
-														})
-													"
-												/>
-												<span>Passive (Hinges only)</span>
-											</label>
-										</div>
-									</div>
-								</template>
-								<div v-else>
-									<Select
-										label="Glass Sash Locking"
-										aria-label="Glass Sash Locking"
-										variant="outline"
-										side="bottom"
-										align="start"
-										:offset="5"
-										class="w-full"
-										:options="LOCKS"
-										:model-value="activeSashCell.node.lock ?? 'multipoint'"
-										@update:model-value="
-											patchCell(activeSashCell.path, {
-												lock: String($event ?? 'multipoint'),
-											})
-										"
-									/>
-								</div>
-
-								<!-- 3. Hinges And Friction Stay -->
-								<div>
-									<Select
-										label="Hinges And Friction Stay"
-										aria-label="Hinges And Friction Stay"
-										variant="outline"
-										side="bottom"
-										align="start"
-										:offset="5"
-										class="w-full"
-										:options="HINGE_STAY_OPTIONS"
-										:model-value="normalizedHingeStay(activeSashCell.node)"
-										@update:model-value="
-											onChangeHingeStay(activeSashCell, $event)
-										"
-									/>
-								</div>
-
-								<!-- 4. Hinge Side (1 per row) -->
-								<div>
-									<Select
-										label="Hinge"
-										aria-label="Hinge"
-										variant="outline"
-										side="bottom"
-										align="start"
-										:offset="5"
-										class="w-full"
-										:options="HINGES"
-										:model-value="activeSashCell.node.hinge ?? NONE"
-										@update:model-value="
-											patchCell(activeSashCell.path, {
-												hinge: optStr($event),
-											})
-										"
-									/>
-								</div>
-
-								<!-- 5. Opening (1 per row) -->
-								<div>
-									<Select
-										label="Opening"
-										aria-label="Opening"
-										variant="outline"
-										side="bottom"
-										align="start"
-										:offset="5"
-										class="w-full"
-										:options="OPENINGS"
-										:model-value="activeSashCell.node.opening ?? NONE"
-										@update:model-value="
-											patchCell(activeSashCell.path, {
-												opening: optStr($event),
-											})
-										"
-									/>
-								</div>
-
-								<!-- 6. Hinge type (1 per row) -->
-								<div>
-									<Select
-										label="Hinge type"
-										aria-label="Hinge type"
-										variant="outline"
-										side="bottom"
-										align="start"
-										:offset="5"
-										class="w-full"
-										:options="HINGE_TYPES"
-										:model-value="activeSashCell.node.hinge_type ?? NONE"
-										@update:model-value="
-											patchCell(activeSashCell.path, {
-												hinge_type: optStr<'friction' | 'butt'>($event),
-											})
-										"
-									/>
-								</div>
-
-								<!-- 7. Hardware Caption + Door / Window Handle & Hinge Items -->
-								<template v-if="activeSashCell.node.sashConfig === 'door'">
-									<div
-										v-if="activeSashCell.node.activeLeaf !== false"
-										class="space-y-1"
-									>
-										<div
-											class="pt-0.5 text-[10.5px] font-semibold uppercase tracking-wider text-[#64748b]"
-										>
-											Casement Active Door Sash Handle Locking Set
-										</div>
-										<Select
-											aria-label="Door Handle Locking Set"
-											variant="outline"
-											side="bottom"
-											align="start"
-											:offset="5"
-											class="w-full"
-											:options="DOOR_HANDLE_SET_OPTIONS"
-											:model-value="
-												activeSashCell.node.handleItem ||
-												DOOR_HANDLE_SETS[0]
-											"
-											@update:model-value="
-												patchCell(activeSashCell.path, {
-													handleItem: String(
-														$event ?? DOOR_HANDLE_SETS[0]
-													),
-												})
-											"
-										/>
-									</div>
-									<div
-										v-else
-										class="rounded-[7px] border border-[#e2e8f0] bg-[#f8fafc] px-3 py-2 text-[12px] text-[#475569]"
-									>
-										Passive door leaf — no handle or lock set; hinges only.
-									</div>
-									<div class="space-y-1">
-										<div
-											class="pt-0.5 text-[10.5px] font-semibold uppercase tracking-wider text-[#64748b]"
-										>
-											Side Hung Door Sash Hinge
-										</div>
-										<Select
-											aria-label="Door Hinge Item"
-											variant="outline"
-											side="bottom"
-											align="start"
-											:offset="5"
-											class="w-full"
-											:options="DOOR_HINGE_ITEM_OPTIONS"
-											:model-value="
-												activeSashCell.node.hingeItem ||
-												DOOR_HINGE_ITEMS[0]
-											"
-											@update:model-value="
-												patchCell(activeSashCell.path, {
-													hingeItem: String(
-														$event ?? DOOR_HINGE_ITEMS[0]
-													),
-												})
-											"
-										/>
-									</div>
-								</template>
 								<div
-									v-else
-									class="border-t border-[#eef2f6] pt-2 text-[10.5px] font-semibold uppercase tracking-wider text-[#64748b]"
+									class="space-y-1 border-t border-[#eef1f5] pt-2 text-[11.5px]"
 								>
-									CASEMENT WINDOW
-									{{
-										activeSashCell.node.lock === "singlepoint"
-											? "SINGLE"
-											: "MULTI"
-									}}
-									POINT LOCK
-								</div>
-
-								<!-- 8. Handle (1 per row) -->
-								<div>
-									<Select
-										label="Handle"
-										aria-label="Handle"
-										variant="outline"
-										side="bottom"
-										align="start"
-										:offset="5"
-										class="w-full"
-										:options="HANDLES"
-										:model-value="activeSashCell.node.handle ?? NONE"
-										@update:model-value="
-											patchCell(activeSashCell.path, {
-												handle: optStr<'multipoint' | 'single'>($event),
-											})
-										"
-									/>
-								</div>
-
-								<!-- 9. Opening limiter (1 per row) -->
-								<div>
-									<Select
-										label="Opening limiter"
-										aria-label="Opening limiter"
-										variant="outline"
-										side="bottom"
-										align="start"
-										:offset="5"
-										class="w-full"
-										:options="limiterOptions"
-										:model-value="flagValue(activeSashCell.node.limiter)"
-										@update:model-value="
-											patchCell(activeSashCell.path, {
-												limiter: flagPatch($event),
-											})
-										"
-									/>
-								</div>
-
-								<!-- 10. Fly mesh (1 per row) -->
-								<div>
-									<Select
-										label="Fly mesh"
-										aria-label="Fly mesh"
-										variant="outline"
-										side="bottom"
-										align="start"
-										:offset="5"
-										class="w-full"
-										:options="meshOptions"
-										:model-value="flagValue(activeSashCell.node.mesh)"
-										@update:model-value="
-											patchCell(activeSashCell.path, {
-												mesh: flagPatch($event),
-											})
-										"
-									/>
-								</div>
-
-								<!-- 11. GHH (mm) (1 per row) -->
-								<div>
-									<label class="eva-field-label">GHH (mm)</label>
-									<div class="relative">
-										<input
-											type="number"
-											aria-label="GHH (mm)"
-											class="eva-field-input pr-10 font-mono tabular-nums"
-											:value="activeSashCell.node.ghh ?? ''"
-											@change="
-												patchCell(activeSashCell.path, {
-													ghh: optNum($event),
-												})
-											"
-										/>
-										<span
-											class="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 font-mono text-[11px] font-medium text-[#94a3b8]"
-											>mm</span
-										>
-									</div>
-								</div>
-
-								<!-- 12. Allow sash equalization checkbox -->
-								<label
-									class="flex cursor-pointer items-center gap-2 pt-0.5 text-[13px] text-[#2b2f36]"
-								>
-									<input
-										type="checkbox"
-										:checked="activeSashCell.node.allowEqualization !== false"
-										class="size-4 accent-[#1a6fd4]"
-										@change="
-											patchCell(activeSashCell.path, {
-												allowEqualization: (
-													$event.target as HTMLInputElement
-												).checked,
-											})
-										"
-									/>
-									<span>Allow sash equalization</span>
-								</label>
-							</template>
-
-							<!-- Computed Engineering Summary (1 stat per row) -->
-							<div class="space-y-1.5 border-t border-[#e6e8ec] pt-2 text-[12px]">
-								<div class="flex items-center justify-between">
-									<span class="text-[#5b6472]">Sash width</span>
-									<span class="font-mono font-medium">{{
-										activeSashDims.w
-									}}</span>
-								</div>
-								<div class="flex items-center justify-between">
-									<span class="text-[#5b6472]">Sash height</span>
-									<span class="font-mono font-medium">{{
-										activeSashDims.h
-									}}</span>
-								</div>
-								<div class="flex items-center justify-between">
-									<span class="text-[#5b6472]">Sash size</span>
-									<span class="font-mono font-medium">{{
-										activeSashDims.size
-									}}</span>
-								</div>
-								<div
-									v-if="!activeSashCell.node.isSliding"
-									class="flex items-center justify-between"
-								>
-									<span class="text-[#5b6472]">Hinges</span>
-									<span class="font-mono font-medium">{{
-										activeSashHingeCount
-									}}</span>
-								</div>
-							</div>
-						</div>
-
-						<!-- Sub-panel: Mullion or Transom Bar (1 per row + prototype drag hint) -->
-						<div
-							v-else-if="
-								(row.key === 'mullion' || row.key === 'transom') &&
-								activeBarMap[row.key]
-							"
-							:data-testid="`series-sub-${row.key}`"
-							:style="subPanelStyle"
-						>
-							<div
-								v-if="activeBarMap[row.key]!.bars.length > 1"
-								style="display: flex; flex-wrap: wrap; gap: 4px"
-							>
-								<button
-									v-for="b in activeBarMap[row.key]!.bars"
-									:key="b.id"
-									type="button"
-									:style="pillStyle(activeBarMap[row.key]!.bar.id === b.id)"
-									@click="store.select(b.id)"
-								>
-									{{ b.id }}
-								</button>
-							</div>
-							<div v-if="activeBarMap[row.key]!.split" class="space-y-2">
-								<FormControl
-									type="number"
-									:label="`${activeBarMap[row.key]!.bar.id} position (mm)`"
-									:model-value="activeBarMap[row.key]!.split!.at[activeBarMap[row.key]!.bar.index]"
-									@change="
-										moveSplitBar(
-											activeBarMap[row.key]!.bar.splitPath,
-											activeBarMap[row.key]!.bar.index,
-											$event
-										)
-									"
-								/>
-								<div>
-									<div
-										class="flex items-center justify-between font-mono text-[11px] text-gray-500"
-									>
-										<span>{{
-											row.key === "mullion"
-												? "Distance from Left"
-												: "Distance from Top"
+									<div>
+										<span class="text-[#64748b]">Glass thickness:</span>
+										<span class="font-medium text-[#0f172a]">{{
+											autoBeadGasketPreview.glassThickness
 										}}</span>
-										<span>{{ activeBarMap[row.key]!.pct }}%</span>
 									</div>
-									<input
-										type="range"
-										min="10"
-										max="90"
-										:value="activeBarMap[row.key]!.pct"
-										class="h-1.5 w-full cursor-pointer appearance-none rounded-lg bg-gray-200 accent-[#1a6fd4]"
-										@input="
-											onSlideSplitBar(
-												activeBarMap[row.key]!.bar.splitPath,
-												activeBarMap[row.key]!.bar.index,
-												activeBarMap[row.key]!.bar.dir,
-												$event
-											)
-										"
-									/>
-								</div>
-							</div>
-							<div
-								class="rounded-[4px] border border-[#e3e7ee] bg-[#f7f8fa] px-3 py-2 text-[11.5px] text-[#4b5563]"
-							>
-								You can also drag
-								<b>{{ activeBarMap[row.key]!.bar.id }}</b> directly on the canvas
-								to reposition it.
-							</div>
-							<div class="space-y-1.5 border-t border-[#e6e8ec] pt-2 text-[12px]">
-								<div class="flex items-center justify-between">
-									<span class="text-[#5b6472]">Cut length</span>
-									<span class="font-mono font-medium">{{
-										activeBarMap[row.key]!.cutLength
-									}}</span>
-								</div>
-								<div class="flex items-center justify-between">
-									<span class="text-[#5b6472]">Span</span>
-									<span class="font-mono font-medium"
-										>{{ activeBarMap[row.key]!.bar.length }} mm</span
-									>
-								</div>
-								<div class="flex items-center justify-between">
-									<span class="text-[#5b6472]">Face width</span>
-									<span class="font-mono font-medium"
-										>{{ activeBarMap[row.key]!.face }} mm</span
-									>
-								</div>
-								<div class="flex items-center justify-between">
-									<span class="text-[#5b6472]">Position</span>
-									<span class="font-mono font-medium">
-										{{
-											activeBarMap[row.key]!.bar.dir === "v"
-												? activeBarMap[row.key]!.bar.x
-												: activeBarMap[row.key]!.bar.y
-										}}
-										mm
-									</span>
-								</div>
-								<div
-									v-if="activeBarMap[row.key]!.member?.profile"
-									class="flex items-center justify-between"
-								>
-									<span class="text-[#5b6472]">Profile</span>
-									<span class="font-mono font-medium">{{
-										activeBarMap[row.key]!.member!.profile
-									}}</span>
-								</div>
-								<div
-									v-if="activeBarMap[row.key]!.member?.angles"
-									class="flex items-center justify-between"
-								>
-									<span class="text-[#5b6472]">Cut angles</span>
-									<span class="font-mono font-medium">
-										{{
-											Array.isArray(activeBarMap[row.key]!.member!.angles)
-												? activeBarMap[row.key]!.member!.angles!.map(
-														(a) => `${Number(a) === 135 ? 45 : a}°`
-												  ).join(" / ")
-												: activeBarMap[row.key]!.member!.angles
-										}}
-									</span>
-								</div>
-							</div>
-							<div class="flex justify-end border-t border-gray-200/70 pt-1.5">
-								<button
-									type="button"
-									class="text-xs font-medium text-red-600 hover:underline"
-									@click.prevent="
-										onRemoveSplitPath(activeBarMap[row.key]!.bar.splitPath)
-									"
-								>
-									Remove split
-								</button>
-							</div>
-						</div>
-
-						<!-- Sub-panel: Bead (Prototype Automatic Rule + Top/Left/Bottom/Right breakdown + Frappe Controls) -->
-						<div
-							v-else-if="row.key === 'bead'"
-							data-testid="series-sub-bead"
-							:style="subPanelStyle"
-						>
-							<div
-								v-if="beadedCells.length > 1"
-								style="
-									display: flex;
-									flex-wrap: wrap;
-									align-items: center;
-									gap: 4px;
-								"
-							>
-								<button
-									type="button"
-									:style="pillStyle(!scopedBeadCell)"
-									@click="store.select('')"
-								>
-									All
-								</button>
-								<button
-									v-for="cell in beadedCells"
-									:key="cell.path"
-									type="button"
-									:style="pillStyle(scopedBeadCell?.path === cell.path)"
-									@click="store.select(cell.path)"
-								>
-									G{{
-										Math.max(
-											1,
-											glassCells.findIndex((g) => g.path === cell.path) + 1
-										)
-									}}
-								</button>
-							</div>
-							<div
-								class="rounded-[4px] border border-[#e3e7ee] bg-[#f7f8fa] p-2.5 text-[11.5px] text-[#374151]"
-							>
-								<div
-									class="text-[10.5px] font-semibold uppercase tracking-wide text-[#6b7280]"
-								>
-									Automatic Rule Selection
-								</div>
-								Auto-selected from <b>{{ activeGlassThicknessLabel }}</b> glazing
-								in <b>{{ store.seriesVersion || activeSeriesBrand }}</b
-								>.
-							</div>
-							<div class="flex flex-col gap-1.5">
-								<div
-									v-for="side in (['Top', 'Left', 'Bottom', 'Right'] as const)"
-									:key="side"
-									class="overflow-hidden rounded-[4px]"
-								>
-									<button
-										type="button"
-										class="flex h-[36px] w-full items-center justify-between px-3 text-left text-[12.5px] font-semibold transition"
-										:class="
-											openBeadSide === side
-												? 'bg-[#e6effb] text-[#1a6fd4]'
-												: 'bg-[#f0f1f3] text-[#2b2f36] hover:bg-[#e7e9ed]'
-										"
-										@click="openBeadSide = openBeadSide === side ? null : side"
-									>
-										<span>{{ side }}</span>
-										<span class="text-xs">{{
-											openBeadSide === side ? "∧" : "∨"
+									<div>
+										<span class="text-[#64748b]">Bead / Glazing Gasket:</span>
+										<span class="font-medium text-[#0f172a]">{{
+											autoBeadGasketPreview.beadGasket
 										}}</span>
-									</button>
-									<div
-										v-show="openBeadSide === side"
-										class="space-y-1 border border-t-0 border-[#e5e7eb] bg-white p-2.5 text-[11.5px]"
-									>
-										<div>
-											<span class="text-[#6b7280]">Bead 1:</span>
-											<span class="font-medium text-[#1f2937]">{{
-												autoBeadGasketPreview.bead
-											}}</span>
-										</div>
-										<div>
-											<span class="text-[#6b7280]">Bead Gasket 1:</span>
-											<span class="font-medium text-[#1f2937]">{{
-												autoBeadGasketPreview.beadGasket
-											}}</span>
-										</div>
-										<div>
-											<span class="text-[#6b7280]">Frame Gasket:</span>
-											<span class="font-medium text-[#1f2937]">{{
-												autoBeadGasketPreview.frameGasket
-											}}</span>
-										</div>
+									</div>
+									<div>
+										<span class="text-[#64748b]">Frame Gasket:</span>
+										<span class="font-medium text-[#0f172a]">{{
+											autoBeadGasketPreview.frameGasket
+										}}</span>
 									</div>
 								</div>
 							</div>
-							<div class="space-y-1">
-								<span class="block text-[12.5px] font-medium text-[#2b2f36]"
-									>Corners</span
-								>
-								<div
-									style="
-										display: grid;
-										grid-template-columns: repeat(2, minmax(0, 1fr));
-										background: #eef0f3;
-										border-radius: 7px;
-										padding: 3px;
-										gap: 3px;
-									"
-								>
-									<button
-										type="button"
-										:style="
-											beadJointValue === 'm'
-												? activeSegmentStyle
-												: inactiveSegmentStyle
-										"
-										@click="onSetBeadJoint('m')"
-									>
-										Mitre 45°
-									</button>
-									<button
-										type="button"
-										:style="
-											beadJointValue === 'b'
-												? activeSegmentStyle
-												: inactiveSegmentStyle
-										"
-										@click="onSetBeadJoint('b')"
-									>
-										Square
-									</button>
-								</div>
-							</div>
-							<div class="flex items-center justify-between gap-2 pt-0.5">
-								<span class="text-[12.5px] font-medium text-[#2b2f36]"
-									>Mirror to opposite side</span
-								>
-								<button
-									type="button"
-									:style="
-										store.design.mirrorSync !== false
-											? syncOnStyle
-											: syncOffStyle
-									"
-									@click="
-										store.setMirrorSync(
-											store.design.mirrorSync === false ? true : false
-										)
-									"
-								>
-									{{ store.design.mirrorSync !== false ? "On" : "Off" }}
-								</button>
-							</div>
-							<div class="flex flex-col gap-1.5 border-t border-[#e6e8ec] pt-2">
-								<button
-									type="button"
-									style="
-										height: 34px;
-										border: 1px solid #d7dbe0;
-										border-radius: 4px;
-										background: #ffffff;
-										font-size: 12.5px;
-										font-weight: 500;
-										cursor: pointer;
-										color: #14171c;
-									"
-									@click="onSetBeadAsDefault"
-								>
-									Set as default
-								</button>
-								<button
-									type="button"
-									style="
-										height: 34px;
-										border: 1px solid #d7dbe0;
-										border-radius: 4px;
-										background: #ffffff;
-										font-size: 12.5px;
-										font-weight: 500;
-										cursor: pointer;
-										color: #14171c;
-									"
-									@click="onResetBead"
-								>
-									Reset bead
-								</button>
-							</div>
-						</div>
-
-						<!-- Sub-panel: Louver -->
-						<div
-							v-else-if="
-								row.key === 'louver' &&
-								activeLouverCell &&
-								activeLouverCell.node.type === 'louver'
-							"
-							data-testid="series-sub-louver"
-							:style="subPanelStyle"
-						>
-							<div class="flex items-center justify-between">
-								<span class="text-xs font-semibold text-gray-800"
-									>Louver · {{ cellLabel(activeLouverCell.path) }}</span
-								>
-								<div
-									v-if="louverCells.length > 1"
-									style="display: flex; flex-wrap: wrap; gap: 4px"
-								>
-									<button
-										v-for="cell in louverCells"
-										:key="cell.path"
-										type="button"
-										:style="pillStyle(activeLouverCell.path === cell.path)"
-										@click="store.select(cell.path)"
-									>
-										{{ cellLabel(cell.path) }}
-									</button>
-								</div>
-							</div>
-							<FormControl
-								type="number"
-								label="Blades"
-								min="1"
-								:model-value="activeLouverCell.node.blades"
-								@change="patchCell(activeLouverCell.path, { blades: num($event) })"
-							/>
-							<FormControl
-								type="number"
-								label="Blade width (mm)"
-								min="1"
-								step="1"
-								data-testid="louver-blade-width"
-								:model-value="
-									activeLouverCell.node.bladeWidth ?? DEFAULT_LOUVER_WIDTH
-								"
-								@change="
-									num($event) > 0 &&
-										Number.isFinite(num($event)) &&
-										patchCell(activeLouverCell.path, {
-											bladeWidth: num($event),
-										})
-								"
-							/>
-							<div class="space-y-1.5">
-								<span class="text-xs text-gray-600">Blade material</span>
-								<div
-									class="grid grid-cols-2 gap-1 rounded-lg bg-gray-100 p-1"
-									role="group"
-									aria-label="Blade material"
-								>
-									<button
-										v-for="material in (['metal', 'glass'] as const)"
-										:key="material"
-										type="button"
-										:aria-pressed="
-											(activeLouverCell.node.bladeMaterial ?? 'metal') ===
-											material
-										"
-										:style="
-											(activeLouverCell.node.bladeMaterial ?? 'metal') ===
-											material
-												? activeSegmentStyle
-												: inactiveSegmentStyle
-										"
-										@click="
-											patchCell(activeLouverCell.path, {
-												bladeMaterial: material,
-											})
-										"
-									>
-										{{ material === "metal" ? "Metal" : "Glass" }}
-									</button>
-								</div>
-							</div>
-						</div>
-
-						<!-- Sub-panel: Steel Exhaust Fan Cut -->
-						<div
-							v-else-if="row.key === 'fan' && activeFanCell"
-							data-testid="exhaust-cut-controls"
-							:style="subPanelStyle"
-						>
-							<div class="flex items-center justify-between text-xs text-blue-700">
-								<span>Exhaust fan cut · {{ cellLabel(activeFanCell.path) }}</span>
-								<button
-									type="button"
-									@click="patchCell(activeFanCell.path, { fan: false })"
-								>
-									Remove cut
-								</button>
-							</div>
-							<div class="flex items-center justify-between text-xs">
-								<span style="color: #5b6472">Material</span>
-								<span data-testid="steel-infill" class="font-medium text-gray-900"
-									>Steel sheet</span
-								>
-							</div>
-							<FormControl
-								type="number"
-								label="Steel thickness (mm)"
-								:model-value="steelThickness(activeFanCell.node)"
-								@change="
-									patchCell(activeFanCell.path, { steelThickness: num($event) })
-								"
-							/>
-							<p
-								v-if="
-									activeFanCell.node.steelThickness !== undefined &&
-									(!Number.isFinite(activeFanCell.node.steelThickness) ||
-										activeFanCell.node.steelThickness <= 0)
-								"
-								class="text-xs text-red-600"
-								role="alert"
-							>
-								Enter a positive sheet thickness.
-							</p>
-							<FormControl
-								type="number"
-								label="Cut diameter (mm)"
-								:model-value="activeFanDims.diameter"
-								@change="patchCellFanCut(activeFanCell, 'diameter', num($event))"
-							/>
-							<FormControl
-								type="number"
-								label="Centre from panel left (mm)"
-								:model-value="activeFanDims.centerX"
-								@change="patchCellFanCut(activeFanCell, 'centerX', num($event))"
-							/>
-							<FormControl
-								type="number"
-								label="Centre from panel top (mm)"
-								:model-value="activeFanDims.centerY"
-								@change="patchCellFanCut(activeFanCell, 'centerY', num($event))"
-							/>
-							<p
-								v-if="activeFanDims.invalid"
-								class="text-xs text-red-600"
-								role="alert"
-							>
-								Enter a positive diameter and keep the entire cut inside the panel.
-							</p>
-						</div>
-
-						<!-- Sub-panel: Grill -->
-						<div
-							v-else-if="
-								row.key === 'grill' &&
-								activeGrillCell &&
-								activeGrillCell.node.grill
-							"
-							data-testid="grill-controls"
-							:style="subPanelStyle"
-						>
-							<div class="flex items-center justify-between text-xs">
-								<strong>Grill · {{ cellLabel(activeGrillCell.path) }}</strong>
-								<button
-									class="text-xs text-red-600"
-									@click="patchCell(activeGrillCell.path, { grill: undefined })"
-								>
-									Remove grill
-								</button>
-							</div>
-							<FormControl
-								v-for="field in grillFields"
-								:key="field.key"
-								type="number"
-								:label="field.label"
-								:model-value="grillConfig(activeGrillCell.node.grill)[field.key]"
-								@change="patchCellGrill(activeGrillCell, field.key, num($event))"
-							/>
-							<p class="text-xs text-gray-500">
-								Depth is measured from the section datum. Negative values place the
-								grill toward the inside.
-							</p>
 						</div>
 					</div>
-				</template>
-			</div>
 
-			<div
-				class="flex h-[54px] shrink-0 items-center justify-end gap-2.5 border-t border-[#edf0f4] px-3.5"
-			>
-				<button
-					type="button"
-					class="h-[34px] rounded-[7px] px-3.5 text-[13px] font-medium text-[#475569] transition-colors hover:bg-[#f1f5f9] hover:text-[#0f172a]"
-					@click="cancelFlyout"
-				>
-					Cancel
-				</button>
-				<button
-					type="button"
-					class="h-[34px] rounded-[7px] bg-[#1a6fd4] px-4 text-[13px] font-semibold text-white shadow-xs transition-colors hover:bg-[#155db3]"
-					@click="applyFlyout"
-				>
-					Apply
-				</button>
-			</div>
-		</section>
+					<div
+						v-if="flyoutKey !== 'bead'"
+						class="flex h-[54px] shrink-0 items-center justify-end gap-2.5 border-t border-[#edf0f4] px-3.5"
+					>
+						<button
+							type="button"
+							class="h-[34px] rounded-[7px] px-3.5 text-[13px] font-medium text-[#475569] transition-colors hover:bg-[#f1f5f9] hover:text-[#0f172a]"
+							@click="cancelFlyout"
+						>
+							Cancel
+						</button>
+						<button
+							type="button"
+							data-testid="flyout-apply-btn"
+							:disabled="!hasFlyoutChanges"
+							class="h-[34px] rounded-[7px] px-4 text-[13px] font-semibold transition-colors"
+							:class="
+								hasFlyoutChanges
+									? 'bg-[#1a6fd4] text-white shadow-xs hover:bg-[#155db3]'
+									: 'cursor-not-allowed bg-[#e2e8f0] text-[#94a3b8]'
+							"
+							@click="applyFlyout"
+						>
+							Apply
+						</button>
+					</div>
+				</div>
+			</section>
+		</Transition>
 
 		<ProfilePickerModal
 			v-model="pickerOpen"
@@ -5629,6 +6468,130 @@ const flyoutTitle = computed(() => {
 			:series="store.seriesVersion"
 			:glasses="pickerGlasses"
 			@select="onGlassPickerSelect"
+		/>
+
+		<!-- Multi-sash configuration batch apply modal -->
+		<div
+			v-if="sashConfigModal"
+			data-testid="sash-config-modal"
+			role="dialog"
+			aria-modal="true"
+			aria-labelledby="sash-config-modal-title"
+			class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 px-4 backdrop-blur-[2px]"
+			@click.self="cancelSashConfigModal"
+		>
+			<div
+				class="w-full max-w-[420px] overflow-hidden rounded-[8px] border border-[#dcdfe4] bg-white shadow-[0_14px_36px_rgba(15,23,42,0.18)]"
+			>
+				<div class="border-b border-[#f0f1f3] px-5 py-4">
+					<h3
+						id="sash-config-modal-title"
+						class="text-[15px] font-semibold text-[#1e293b]"
+					>
+						{{
+							sashConfigModal.targetConfig === "door"
+								? "Convert sashes to Casement Door"
+								: "Convert sashes to Casement Window"
+						}}
+					</h3>
+					<p class="mt-1 text-[12.5px] text-[#64748b]">
+						Select which sashes should be changed to
+						<b class="text-[#0f172a]">{{
+							sashConfigModal.targetConfig === "door"
+								? "Casement Door Sash"
+								: "Casement Window Sash"
+						}}</b
+						>:
+					</p>
+				</div>
+				<div class="max-h-[300px] space-y-2 overflow-y-auto px-5 py-3.5">
+					<div class="flex items-center justify-between text-[12px]">
+						<span class="font-medium text-[#64748b]"
+							>{{ sashConfigModal.selectedPaths.length }} of
+							{{ sashCells.length }} selected</span
+						>
+						<button
+							type="button"
+							data-testid="sash-config-select-all"
+							class="font-semibold text-[#1a6fd4] hover:underline"
+							@click="selectAllSashConfigModal"
+						>
+							{{
+								sashConfigModal.selectedPaths.length === sashCells.length
+									? "Only current sash"
+									: "Select all sashes"
+							}}
+						</button>
+					</div>
+					<label
+						v-for="cell in sashCells"
+						:key="cell.path"
+						:data-testid="`sash-config-option-${cell.path}`"
+						class="flex cursor-pointer items-center gap-3 rounded-[6px] border px-3 py-2 text-[13px] transition"
+						:class="
+							sashConfigModal.selectedPaths.includes(cell.path)
+								? 'border-[#1a6fd4] bg-[#eef5ff]/60'
+								: 'border-[#e2e8f0] bg-white hover:bg-[#f8fafc]'
+						"
+					>
+						<input
+							type="checkbox"
+							:checked="sashConfigModal.selectedPaths.includes(cell.path)"
+							class="size-4 accent-[#1a6fd4]"
+							@change="toggleSashConfigModalPath(cell.path)"
+						/>
+						<div class="min-w-0 flex-1">
+							<div class="flex items-center gap-1.5 font-semibold text-[#0f172a]">
+								<span>{{ cellLabel(cell.path) }}</span>
+								<span
+									v-if="cell.path === sashConfigModal.sourcePath"
+									class="rounded bg-[#e6effb] px-1.5 py-0.5 text-[10px] font-semibold text-[#1a6fd4]"
+									>Current</span
+								>
+							</div>
+							<div class="text-[11.5px] text-[#64748b]">
+								Currently
+								{{
+									cell.node.type === "sash" && cell.node.sashConfig === "door"
+										? "Casement Door Sash"
+										: "Casement Window Sash"
+								}}
+								· {{ cell.node.type === "sash" ? cell.node.hinge || "left" : "" }}
+							</div>
+						</div>
+					</label>
+				</div>
+				<div
+					class="flex items-center justify-end gap-2 border-t border-[#f0f1f3] bg-[#f8fafc] px-5 py-3"
+				>
+					<button
+						type="button"
+						class="h-8 rounded-[4px] border border-[#d1d5db] bg-white px-3.5 text-[13px] font-medium text-[#374151] hover:bg-[#f3f4f6]"
+						@click="cancelSashConfigModal"
+					>
+						Cancel
+					</button>
+					<button
+						type="button"
+						data-testid="confirm-sash-config-btn"
+						:disabled="!sashConfigModal.selectedPaths.length"
+						class="h-8 rounded-[4px] bg-[#1a6fd4] px-3.5 text-[13px] font-semibold text-white hover:bg-[#155db3] disabled:cursor-not-allowed disabled:opacity-50"
+						@click="confirmSashConfigModal"
+					>
+						Apply to {{ sashConfigModal.selectedPaths.length }}
+						{{ sashConfigModal.selectedPaths.length === 1 ? "sash" : "sashes" }}
+					</button>
+				</div>
+			</div>
+		</div>
+
+		<SeriesSwitchModal
+			:open="!!seriesSwitchPrompt"
+			:current-series="activeSeriesBrand"
+			:target-product="seriesSwitchPrompt?.targetProduct ?? 'Door'"
+			:candidates="seriesSwitchPrompt?.candidates ?? []"
+			@confirm="confirmSeriesSwitchPrompt"
+			@cancel="cancelSeriesSwitchPrompt"
 		/>
 	</div>
 </template>
@@ -5649,7 +6612,7 @@ const flyoutTitle = computed(() => {
 .eva-rail-form :deep(button[role="combobox"]),
 .eva-fly-body :deep(button[role="combobox"]),
 .eva-fly-body :deep(select),
-.eva-fly-body :deep(input:not([type="checkbox"]):not([type="radio"]):not([type="range"])) {
+.eva-fly-body :deep(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not(.eva-unit-input)) {
 	height: 36px !important;
 	min-height: 36px !important;
 	width: 100% !important;
@@ -5663,6 +6626,33 @@ const flyoutTitle = computed(() => {
 	padding-right: 10px !important;
 	box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04) !important;
 	transition: border-color 150ms ease, box-shadow 150ms ease, background-color 150ms ease !important;
+}
+
+.eva-rail-form :deep(.eva-field-input.eva-unit-input),
+.eva-fly-body :deep(input.eva-unit-input:not([type="checkbox"]):not([type="radio"]):not([type="range"])) {
+	height: 36px !important;
+	min-height: 36px !important;
+	width: 100% !important;
+	border-radius: 7px !important;
+	border: 1px solid #d5dbe3 !important;
+	background-color: #ffffff !important;
+	color: #0f172a !important;
+	font-size: 13px !important;
+	font-weight: 500 !important;
+	padding-left: 10px !important;
+	padding-right: 42px !important;
+	-moz-appearance: textfield !important;
+	appearance: textfield !important;
+	box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04) !important;
+	transition: border-color 150ms ease, box-shadow 150ms ease, background-color 150ms ease !important;
+}
+
+.eva-rail-form :deep(.eva-unit-input::-webkit-inner-spin-button),
+.eva-rail-form :deep(.eva-unit-input::-webkit-outer-spin-button),
+.eva-fly-body :deep(.eva-unit-input::-webkit-inner-spin-button),
+.eva-fly-body :deep(.eva-unit-input::-webkit-outer-spin-button) {
+	-webkit-appearance: none !important;
+	margin: 0 !important;
 }
 
 .eva-rail-form :deep(button[role="combobox"]),
@@ -5762,5 +6752,74 @@ const flyoutTitle = computed(() => {
 	background-color: #f8fafc !important;
 	color: #64748b !important;
 	box-shadow: none !important;
+}
+
+.eva-fly-enter-active,
+.eva-fly-leave-active {
+	overflow: hidden !important;
+	transition: width 240ms cubic-bezier(0.22, 1, 0.36, 1),
+		max-height 240ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease;
+}
+
+@media (min-width: 768px) {
+	.eva-fly-enter-active,
+	.eva-fly-leave-active {
+		will-change: width;
+	}
+
+	.eva-fly-enter-from,
+	.eva-fly-leave-to {
+		width: 0 !important;
+		border-right-width: 0 !important;
+	}
+
+	.eva-fly-enter-to,
+	.eva-fly-leave-from {
+		width: 320px;
+	}
+}
+
+@media (max-width: 767px) {
+	.eva-fly-enter-active,
+	.eva-fly-leave-active {
+		will-change: max-height;
+	}
+
+	.eva-fly-enter-from,
+	.eva-fly-leave-to {
+		max-height: 0;
+		border-bottom-width: 0 !important;
+	}
+
+	.eva-fly-enter-to,
+	.eva-fly-leave-from {
+		max-height: 75vh;
+	}
+}
+
+.eva-dropdown-reveal {
+	animation: evaDropdownIn 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+	transform-origin: top center;
+}
+
+@keyframes evaDropdownIn {
+	from {
+		opacity: 0;
+		transform: translateY(-4px) scale(0.985);
+	}
+	to {
+		opacity: 1;
+		transform: translateY(0) scale(1);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.eva-fly-enter-active,
+	.eva-fly-leave-active {
+		transition: none;
+	}
+	.eva-dropdown-reveal {
+		animation: none;
+	}
 }
 </style>

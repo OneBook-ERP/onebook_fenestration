@@ -2027,21 +2027,21 @@ defineExpose({ getSvgMarkup, zoom, pan, zoomIn, zoomOut, resetView, panBy });
 				/>
 				<g style="cursor: pointer" @click="emit('edit-dim', 'w')">
 					<rect
-						:x="frameBox.x + frameBox.w / 2 - 30"
-						:y="frameBox.y + frameBox.h + (cols.length ? 41 : 17)"
-						width="60"
-						height="22"
-						rx="2"
+						:x="frameBox.x + frameBox.w / 2 - 35"
+						:y="frameBox.y + frameBox.h + (cols.length ? 39 : 15)"
+						width="70"
+						height="26"
+						rx="3"
 						fill="#FFFFFF"
 						stroke="#DFE4EC"
 						stroke-width="1"
 					/>
 					<text
 						:x="frameBox.x + frameBox.w / 2"
-						:y="frameBox.y + frameBox.h + (cols.length ? 56 : 32)"
+						:y="frameBox.y + frameBox.h + (cols.length ? 57.5 : 33.5)"
 						text-anchor="middle"
-						font-size="13"
-						font-weight="600"
+						font-size="16"
+						font-weight="700"
 						stroke="none"
 					>
 						{{ fmt(design.width) }}
@@ -2102,21 +2102,21 @@ defineExpose({ getSvgMarkup, zoom, pan, zoomIn, zoomOut, resetView, panBy });
 					@click="emit('edit-dim', 'h')"
 				>
 					<rect
-						x="-28"
-						y="-11"
-						width="56"
-						height="22"
-						rx="2"
+						x="-35"
+						y="-13"
+						width="70"
+						height="26"
+						rx="3"
 						fill="#FFFFFF"
 						stroke="#DFE4EC"
 						stroke-width="1"
 					/>
 					<text
 						x="0"
-						y="4.5"
+						y="5.5"
 						text-anchor="middle"
-						font-size="13"
-						font-weight="600"
+						font-size="16"
+						font-weight="700"
 						stroke="none"
 					>
 						{{ fmt(design.height) }}

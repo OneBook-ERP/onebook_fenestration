@@ -26,11 +26,13 @@ SUMMARY_FIELDS = (
 
 
 def set_defaults(doc) -> None:
-	"""Fill kerf and minimum rest from Fenestration Settings when the plan leaves them empty."""
+	"""Fill kerf, bar end trim, and minimum rest from Fenestration Settings when the plan leaves them empty."""
 	if not doc.is_new():
 		return
 	if doc.kerf_mm is None:
 		doc.kerf_mm = _setting("cut_kerf_mm")
+	if doc.get("bar_trim_mm") is None:
+		doc.bar_trim_mm = _setting("bar_trim_mm")
 	if doc.min_rest_mm is None:
 		doc.min_rest_mm = _setting("min_rest_mm")
 
@@ -95,7 +97,13 @@ def build_plan(doc) -> None:
 		info = profile_info(profile)
 		if not info:
 			frappe.throw(_("Fenestration Profile {0} no longer exists.").format(profile))
-		result = optimize(pieces, parse_bar_lengths(info.bar_lengths, profile), doc.kerf_mm, doc.min_rest_mm)
+		result = optimize(
+			pieces,
+			parse_bar_lengths(info.bar_lengths, profile),
+			doc.kerf_mm,
+			doc.min_rest_mm,
+			bar_trim_mm=flt(doc.get("bar_trim_mm")),
+		)
 		stats = wastage(result, flt(info.kg_per_m))
 		groups.append(
 			{

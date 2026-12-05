@@ -369,6 +369,9 @@ def _map_downstream_doc(
 
 
 def _prepare_sales_order(doc, src, po_no: str | None = None) -> None:
+	from onebook_fenestration.crm.quotation import ensure_sales_order_customer
+
+	ensure_sales_order_customer(doc, src, throw=True)
 	delivery_date = doc.get("delivery_date") or add_days(nowdate(), 14)
 	doc.delivery_date = delivery_date
 	for row in doc.get("items") or []:

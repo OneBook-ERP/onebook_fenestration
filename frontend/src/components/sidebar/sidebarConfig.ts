@@ -1,4 +1,4 @@
-export type ModuleKey = 'projects' | 'quotes' | 'orders' | 'production' | 'install' | 'reports' | 'studio'
+export type ModuleKey = 'projects' | 'quotes' | 'orders' | 'production' | 'install' | 'reports' | 'studio' | 'settings'
 
 export interface SidebarSubItem {
 	label: string
@@ -8,7 +8,7 @@ export interface SidebarSubItem {
 }
 
 export interface ModuleSectionConfig {
-	key: Exclude<ModuleKey, 'projects' | 'studio'>
+	key: Exclude<ModuleKey, 'projects' | 'studio' | 'settings'>
 	title: string
 	baseRoute: string
 	projectTab: string
@@ -17,7 +17,7 @@ export interface ModuleSectionConfig {
 }
 
 export const PIPELINE_SIDEBAR_CONFIG: Record<
-	Exclude<ModuleKey, 'projects' | 'studio'>,
+	Exclude<ModuleKey, 'projects' | 'studio' | 'settings'>,
 	ModuleSectionConfig
 > = {
 	quotes: {

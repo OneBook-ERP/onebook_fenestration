@@ -50,6 +50,13 @@
 				:hardware-list="hardwareList"
 				@reload="reloadAll"
 			/>
+
+			<FenestrationColorTab
+				v-else-if="activeTab === 'colors'"
+				:colors="colors"
+				:auto-open-new="route.query.new === '1'"
+				@reload="reloadAll"
+			/>
 		</div>
 	</div>
 </template>
@@ -58,6 +65,7 @@
 import { useList } from "frappe-ui";
 import { computed, onMounted, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
+import FenestrationColorTab from "@/components/studio/FenestrationColorTab.vue";
 import FenestrationGlassTab from "@/components/studio/FenestrationGlassTab.vue";
 import FenestrationHardwareTab from "@/components/studio/FenestrationHardwareTab.vue";
 import FenestrationProfileTab from "@/components/studio/FenestrationProfileTab.vue";
@@ -67,11 +75,12 @@ import type {
 	FenestrationGlassRow,
 	FenestrationHardwareRow,
 	FenestrationProfileRow,
+	ProfileFinishRow,
 	ProfileSeriesRow,
 	SeriesVersionRow,
 } from "@/studio/api";
 
-const STUDIO_TABS = ["series", "versions", "profiles", "glass", "hardware"] as const;
+const STUDIO_TABS = ["series", "versions", "profiles", "glass", "hardware", "colors"] as const;
 export type StudioTabId = typeof STUDIO_TABS[number];
 
 const route = useRoute();
@@ -170,6 +179,22 @@ const profiles = computed(() => profileResource.data ?? []);
 const glasses = computed(() => glassResource.data ?? []);
 const hardwareList = computed(() => hardwareResource.data ?? []);
 
+const finishResource = useList<ProfileFinishRow>({
+	doctype: "Profile Finish",
+	fields: [
+		"name",
+		"finish_code",
+		"finish_name",
+		"finish_type",
+		"color",
+		"surcharge_pct",
+		"modified",
+	],
+	orderBy: "finish_name asc",
+	limit: 200,
+});
+const colors = computed(() => finishResource.data ?? []);
+
 const activeTab = computed<StudioTabId>(() => {
 	const t = String(route.query.tab ?? "");
 	return (STUDIO_TABS as readonly string[]).includes(t) ? (t as StudioTabId) : "series";
@@ -202,6 +227,11 @@ const SECTION_META: Record<StudioTabId, { title: string; description: string }> 
 		description:
 			"Import and manage gaskets, beadings, handles, hinges, locks, rollers, and accessories with CAD DXF profiles.",
 	},
+	colors: {
+		title: "Fenestration Color",
+		description:
+			"Add and manage surface finish colors, color codes, hex values, and live color previews.",
+	},
 };
 
 const currentSection = computed(() => SECTION_META[activeTab.value]);
@@ -226,6 +256,7 @@ function reloadAll() {
 	profileResource.reload();
 	glassResource.reload();
 	hardwareResource.reload();
+	finishResource.reload();
 }
 
 onMounted(() => {
@@ -239,6 +270,7 @@ watch(
 		else if (activeTab.value === "versions") versionResource.reload();
 		else if (activeTab.value === "glass") glassResource.reload();
 		else if (activeTab.value === "hardware") hardwareResource.reload();
+		else if (activeTab.value === "colors") finishResource.reload();
 		else seriesResource.reload();
 	}
 );

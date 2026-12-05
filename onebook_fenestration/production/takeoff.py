@@ -23,23 +23,37 @@ def project_material_tree(project_name: str) -> dict:
 	frappe.has_permission("Fenestration Project", "read", project_name, throw=True)
 	project = frappe.get_doc("Fenestration Project", project_name)
 	company = project.company or default_company() or frappe.db.get_value("Company", {}, "name")
+	has_order = frappe.db.has_column("Window Design", "design_order")
+	design_fields = [
+		"name",
+		"design_ref",
+		"design_name",
+		"qty",
+		"series_version",
+		"finish",
+		"floor",
+		"location",
+		"design_json",
+		"design_svg",
+	]
+	if has_order:
+		design_fields.append("design_order")
 	designs = frappe.get_all(
 		"Window Design",
 		filters={"project": project_name, "superseded_by": ("is", "not set")},
-		fields=[
-			"name",
-			"design_ref",
-			"design_name",
-			"qty",
-			"series_version",
-			"finish",
-			"floor",
-			"location",
-			"design_json",
-			"design_svg",
-		],
+		fields=design_fields,
 		order_by="design_ref asc, name asc",
 	)
+	if has_order:
+		designs = sorted(
+			designs,
+			key=lambda r: (
+				0 if int(r.get("design_order") or 0) > 0 else 1,
+				int(r.get("design_order") or 0),
+				str(r.get("design_ref") or "").lower(),
+				str(r.get("name") or ""),
+			),
+		)
 
 	meta_cache = _MasterLookup(company)
 	windows = []

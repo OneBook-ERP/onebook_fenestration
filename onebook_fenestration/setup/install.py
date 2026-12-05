@@ -23,6 +23,12 @@ def after_migrate():
 	_sync()
 
 
+def after_app_install(app_name: str | None = None):
+	"""Ensure CRM/ERPNext fields and layouts sync even if those apps are installed after ours."""
+	if app_name in {"crm", "erpnext"}:
+		_sync()
+
+
 def before_uninstall():
 	for custom_field in frappe.get_all(
 		"Custom Field",
@@ -30,6 +36,12 @@ def before_uninstall():
 		pluck="name",
 	):
 		frappe.delete_doc("Custom Field", custom_field, force=True)
+	for ps in frappe.get_all(
+		"Property Setter",
+		filters={"doc_type": "Quotation", "property": "default_print_format", "value": "Fenestration Quotation"},
+		pluck="name",
+	):
+		frappe.delete_doc("Property Setter", ps, force=True)
 
 
 def _sync():
@@ -38,9 +50,39 @@ def _sync():
 	_ensure_roles()
 	_ensure_partner_customer_groups()
 	sync_crm_customizations()
+	_ensure_quotation_default_print_format()
 	seed_pricing()
 	seed_quote_masters()
 	ensure_production_uoms()
+
+
+def _ensure_quotation_default_print_format():
+	"""Override ERPNext's Quotation default Print Format from onebook_fenestration cleanly."""
+	if not frappe.db.exists("DocType", "Quotation") or not frappe.db.exists(
+		"Print Format", "Fenestration Quotation"
+	):
+		return
+	frappe.make_property_setter(
+		{
+			"doctype_or_field": "DocType",
+			"doctype": "Quotation",
+			"property": "default_print_format",
+			"property_type": "Data",
+			"value": "Fenestration Quotation",
+		},
+		validate_fields_for_doctype=False,
+	)
+	ps_name = frappe.db.exists(
+		"Property Setter", {"doc_type": "Quotation", "property": "default_print_format"}
+	)
+	if ps_name:
+		frappe.db.set_value(
+			"Property Setter",
+			ps_name,
+			{"doctype_or_field": "DocType", "value": "Fenestration Quotation"},
+			update_modified=False,
+		)
+	frappe.clear_cache(doctype="Quotation")
 
 
 def _ensure_roles():
@@ -154,7 +196,7 @@ def _seed_settings():
 			changed = True
 	if changed:
 		settings.save(ignore_permissions=True)
-	for fieldname in ("cut_kerf_mm", "min_rest_mm"):
+	for fieldname in ("cut_kerf_mm", "bar_trim_mm", "min_rest_mm"):
 		from onebook_fenestration.production.cutting_plan import stored_value
 
 		stored = stored_value(fieldname)

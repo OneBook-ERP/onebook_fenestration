@@ -147,7 +147,10 @@ class SeriesSnapshot:
 		member_rules = []
 		for r in sections["member_rules"]:
 			rule = _row(MemberRule, r, f"member rule {r.get('id')}")
-			angles = tuple(45 if int(a) == 135 else int(a) for a in rule.angles)
+			angles = (
+				45 if int(rule.angles[0]) == 135 else int(rule.angles[0]),
+				135 if int(rule.angles[1]) == 45 else int(rule.angles[1]),
+			)
 			when = rule.when or ""
 			member_rules.append(MemberRule(rule.id, rule.role, rule.profile, angles, rule.length, when))
 		return cls(

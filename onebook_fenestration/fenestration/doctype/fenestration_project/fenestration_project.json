@@ -6,11 +6,19 @@
  "field_order": [
   "naming_series",
   "project_title",
+  "crm_deal",
   "customer",
   "fen_partner_type",
   "opportunity",
   "site_address",
+  "fen_skip_deal_address",
   "default_series_version",
+  "defaults_section",
+  "default_finish",
+  "default_glass_supplier",
+  "column_break_defaults",
+  "default_glass_thickness",
+  "default_glass",
   "sharing_section",
   "fen_shared_with_hilux",
   "fen_manufacturing_status",
@@ -44,6 +52,14 @@
    "in_list_view": 1
   },
   {
+   "fieldname": "crm_deal",
+   "fieldtype": "Link",
+   "label": "CRM Deal",
+   "options": "CRM Deal",
+   "in_list_view": 1,
+   "in_standard_filter": 1
+  },
+  {
    "fieldname": "customer",
    "fieldtype": "Link",
    "label": "Customer",
@@ -72,10 +88,50 @@
    "label": "Site Address"
   },
   {
+   "fieldname": "fen_skip_deal_address",
+   "fieldtype": "Check",
+   "label": "Skip Deal Address Prefill",
+   "default": "0",
+   "hidden": 1
+  },
+  {
    "fieldname": "default_series_version",
    "fieldtype": "Link",
    "label": "Default Series Version",
    "options": "Series Version"
+  },
+  {
+   "fieldname": "defaults_section",
+   "fieldtype": "Section Break",
+   "label": "Project Defaults"
+  },
+  {
+   "fieldname": "default_finish",
+   "fieldtype": "Link",
+   "label": "Project Default Surface Finish",
+   "options": "Profile Finish"
+  },
+  {
+   "fieldname": "default_glass_supplier",
+   "fieldtype": "Link",
+   "label": "Project Glass Supplier",
+   "options": "Supplier"
+  },
+  {
+   "fieldname": "column_break_defaults",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "default_glass_thickness",
+   "fieldtype": "Float",
+   "label": "Default Glass Thickness (mm)",
+   "non_negative": 1
+  },
+  {
+   "fieldname": "default_glass",
+   "fieldtype": "Link",
+   "label": "Default Glass",
+   "options": "Fenestration Glass"
   },
   {
    "fieldname": "sharing_section",

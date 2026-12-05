@@ -32,7 +32,7 @@
 		<div class="grid gap-4 border-b border-gray-100 p-4 sm:grid-cols-3">
 			<div>
 				<div class="text-[11px] font-medium uppercase tracking-wide text-gray-400">
-					Customer &amp; Billing
+					{{ details.quotation_to === "CRM Deal" ? "Deal & Billing" : "Customer & Billing" }}
 				</div>
 				<div class="mt-1 text-[13px] font-semibold text-gray-900">
 					{{ details.customer_name || "—" }}
@@ -88,19 +88,34 @@
 					<div class="flex justify-between gap-2">
 						<dt class="text-gray-500">Net Total</dt>
 						<dd class="font-medium tabular-nums text-gray-800">
-							{{ formatMoney(details.net_total) }}
+							{{ money(details.net_total) }}
 						</dd>
 					</div>
 					<div class="flex justify-between gap-2">
 						<dt class="text-gray-500">Taxes &amp; Charges</dt>
 						<dd class="font-medium tabular-nums text-gray-800">
-							{{ formatMoney(details.total_taxes_and_charges) }}
+							{{ money(details.total_taxes_and_charges) }}
 						</dd>
 					</div>
 					<div class="flex justify-between gap-2 border-t border-gray-100 pt-1">
 						<dt class="font-semibold text-gray-900">Grand Total</dt>
 						<dd class="font-semibold tabular-nums text-gray-900">
-							{{ formatMoney(details.rounded_total) }}
+							{{ money(details.grand_total) }}
+						</dd>
+					</div>
+					<div v-if="hasRounding" class="flex justify-between gap-2 text-[12px]">
+						<dt class="text-gray-500">Rounding Adjustment</dt>
+						<dd class="font-medium tabular-nums text-gray-600">
+							{{ money(roundingAmount) }}
+						</dd>
+					</div>
+					<div
+						v-if="hasRounding"
+						class="flex justify-between gap-2 border-t border-gray-100 pt-1"
+					>
+						<dt class="font-semibold text-gray-900">Rounded Total</dt>
+						<dd class="font-semibold tabular-nums text-gray-900">
+							{{ money(details.rounded_total) }}
 						</dd>
 					</div>
 				</dl>
@@ -124,8 +139,12 @@
 					</tr>
 				</thead>
 				<tbody class="divide-y divide-gray-100">
-					<tr v-for="item in details.items" :key="item.idx" class="hover:bg-gray-50/60">
-						<td class="px-4 py-2.5 text-gray-400 tabular-nums">{{ item.idx }}</td>
+					<tr
+						v-for="(item, i) in details.items"
+						:key="`${item.idx ?? 'row'}-${i}`"
+						class="hover:bg-gray-50/60"
+					>
+						<td class="px-4 py-2.5 text-gray-400 tabular-nums">{{ i + 1 }}</td>
 						<td class="px-3 py-2.5">
 							<div class="font-medium text-gray-900">{{ item.item_name }}</div>
 							<div class="text-[11px] text-gray-400">{{ item.item_code }}</div>
@@ -140,12 +159,17 @@
 						</td>
 						<td class="px-3 py-2.5 text-gray-500">{{ item.uom }}</td>
 						<td class="px-3 py-2.5 text-right tabular-nums text-gray-700">
-							{{ formatMoney(item.rate) }}
+							{{ money(item.rate) }}
 						</td>
 						<td
 							class="px-4 py-2.5 text-right font-semibold tabular-nums text-gray-900"
 						>
-							{{ formatMoney(item.amount) }}
+							{{ money(item.amount) }}
+						</td>
+					</tr>
+					<tr v-if="!details.items.length">
+						<td colspan="7" class="px-4 py-6 text-center text-gray-500">
+							No items on this quotation.
 						</td>
 					</tr>
 				</tbody>
@@ -165,15 +189,25 @@
 				</div>
 				<ul class="space-y-1 text-[12px]">
 					<li
-						v-for="t in details.taxes"
-						:key="t.idx"
+						v-for="(t, i) in details.taxes"
+						:key="`${t.idx ?? 'tax'}-${i}`"
 						class="flex justify-between gap-2 text-gray-700"
 					>
 						<span class="truncate"
-							>{{ plainText(t.description) }} ({{ t.rate }}%)</span
+							>{{ plainText(t.description)
+							}}<template
+								v-if="
+									Number(t.rate) > 0 &&
+									t.charge_type !== 'On Item Quantity' &&
+									t.charge_type !== 'Actual' &&
+									!/(?:%|@\s*\d)/.test(plainText(t.description))
+								"
+							>
+								({{ t.rate }}%)</template
+							></span
 						>
 						<span class="shrink-0 font-medium tabular-nums">{{
-							formatMoney(t.tax_amount)
+							money(t.tax_amount)
 						}}</span>
 					</li>
 				</ul>
@@ -200,6 +234,10 @@ import { formatMoney } from "@/money";
 
 const props = defineProps<{ details: QuotationDetail }>();
 
+function money(amount: number | null | undefined): string {
+	return formatMoney(amount, props.details.currency || "INR");
+}
+
 const docLabel = computed(
 	() =>
 		["Draft", "Submitted", "Cancelled"][props.details.docstatus] ??
@@ -213,15 +251,30 @@ const docTheme = computed(
 function plainText(raw: string): string {
 	if (!raw) return "";
 	return raw
-		.replace(/<br\s*\/?>/gi, "\n")
+		.replace(/<br\s*\/?>\s*\n?/gi, "\n")
 		.replace(/<\/(p|div|li|tr)>/gi, "\n")
 		.replace(/<[^>]+>/g, "")
 		.replace(/&nbsp;/gi, " ")
 		.replace(/&amp;/gi, "&")
+		.replace(/&lt;/gi, "<")
+		.replace(/&gt;/gi, ">")
+		.replace(/&quot;/gi, '"')
+		.replace(/&#(?:0*39|x0*27);/gi, "'")
 		.replace(/\n{3,}/g, "\n\n")
 		.trim();
 }
 
 const cleanAddress = computed(() => plainText(props.details.address_display));
 const cleanTerms = computed(() => plainText(props.details.terms));
+const roundingAmount = computed(() => {
+	if (typeof props.details.rounding_adjustment === "number" && Number.isFinite(props.details.rounding_adjustment)) {
+		return props.details.rounding_adjustment;
+	}
+	const grand = Number(props.details.grand_total);
+	const rounded = Number(props.details.rounded_total ?? props.details.grand_total);
+	return Number.isFinite(grand) && Number.isFinite(rounded)
+		? Number((rounded - grand).toFixed(2))
+		: 0;
+});
+const hasRounding = computed(() => Math.abs(roundingAmount.value) >= 0.005);
 </script>

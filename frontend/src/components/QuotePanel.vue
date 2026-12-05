@@ -81,13 +81,16 @@
 			<div class="rounded-xl border border-gray-200 bg-white p-4">
 				<h3 class="mb-3 text-[13px] font-semibold text-gray-900">Commercial Settings</h3>
 				<div class="grid gap-3 sm:grid-cols-2">
-					<Combobox
-						:model-value="info?.customer || ''"
-						label="Customer"
-						placeholder="Select a customer"
-						:options="customerOptions"
-						@update:model-value="saveCustomer"
-					/>
+					<div class="space-y-1.5">
+						<span class="block text-xs font-medium text-ink-gray-6">Deal</span>
+						<div
+							data-testid="commercial-settings-deal"
+							aria-readonly="true"
+							class="flex min-h-8 w-full select-none items-center rounded-md border border-outline-gray-2 bg-surface-gray-2/70 px-2.5 py-1.5 text-[13px] text-ink-gray-9"
+						>
+							<span class="truncate">{{ dealDisplayName }}</span>
+						</div>
+					</div>
 					<FormControl
 						v-model="transport"
 						type="number"
@@ -124,9 +127,10 @@
 </template>
 
 <script setup lang="ts">
-import { Badge, Button, Combobox, FormControl, toast, useList } from "frappe-ui";
+import { Badge, Button, FormControl, toast } from "frappe-ui";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import {
+	getDealProjectPrefill,
 	getQuotationDetails,
 	makeQuotation,
 	quoteStatus,
@@ -142,6 +146,8 @@ import { formatMoney } from "@/money";
 import { printPdfUrl } from "@/print";
 
 interface QuoteInfo {
+	crm_deal?: string | null;
+	deal_label?: string | null;
 	customer?: string | null;
 	transport_charges?: number | null;
 	quotation?: string | null;
@@ -150,24 +156,44 @@ interface QuoteInfo {
 const props = defineProps<{ project: string; info?: QuoteInfo; flow?: ProjectFlowState | null }>();
 const emit = defineEmits<{ changed: []; repriced: [] }>();
 
-const customers = useList<{ name: string; customer_name: string }>({
-	doctype: "Customer",
-	fields: ["name", "customer_name"],
-	limit: 500,
-});
-const customerOptions = computed(() =>
-	(customers.data ?? []).map((c) => ({ label: c.customer_name || c.name, value: c.name }))
-);
-
 const status = ref<QuoteStatus | null>(null);
 const details = ref<QuotationDetail | null>(null);
 const detailsLoading = ref(false);
 const repricing = ref(false);
 const quoting = ref(false);
 const quoteError = ref("");
+const resolvedDeal = ref<{ crm_deal: string; label: string } | null>(null);
+let dealLookupSeq = 0;
+let statusSeq = 0;
 const transport = ref<string | number>(props.info?.transport_charges ?? 0);
 let savedTransport = Number(props.info?.transport_charges ?? 0);
 let timer: ReturnType<typeof setTimeout> | undefined;
+
+const activeDealId = computed(() => (props.info?.crm_deal || status.value?.crm_deal || "").trim());
+
+const dealDisplayName = computed(() => {
+	const dealId = activeDealId.value;
+	if (dealId) {
+		const statusMatchesDeal = !status.value?.crm_deal || status.value.crm_deal === dealId;
+		if (statusMatchesDeal && status.value) {
+			const fromStatus = (
+				status.value.deal_organization ||
+				status.value.deal_lead_name ||
+				status.value.deal_display_name ||
+				""
+			).trim();
+			if (fromStatus) return fromStatus;
+		}
+		if (resolvedDeal.value?.crm_deal === dealId && resolvedDeal.value.label) {
+			return resolvedDeal.value.label;
+		}
+		if (props.info?.deal_label?.trim()) {
+			return props.info.deal_label.trim();
+		}
+		return dealId;
+	}
+	return (props.info?.customer || "").trim() || "No deal linked";
+});
 
 const hasDraft = computed(() => !!status.value?.quotation && status.value.docstatus === 0);
 const hasSubmitted = computed(() => !!status.value?.quotation && status.value.docstatus === 1);
@@ -200,6 +226,7 @@ const staleDetail = computed(() => {
 		stale.added.length ? `Added: ${stale.added.join(", ")}` : "",
 		stale.removed.length ? `Removed: ${stale.removed.join(", ")}` : "",
 		stale.transport_changed ? "Transport charges changed" : "",
+		stale.order_changed ? "Design order changed" : "",
 	];
 	return parts.filter(Boolean).join(" · ");
 });
@@ -221,29 +248,40 @@ const assemblyDetailUrl = computed(() =>
 	printPdfUrl("Fenestration Project", props.project, "Fenestration Assembly Detail")
 );
 
-async function loadDetails(quotationName?: string | null) {
+async function loadDetails(quotationName?: string | null, seq?: number) {
 	if (!quotationName) {
-		details.value = null;
+		if (seq === undefined || seq === statusSeq) {
+			details.value = null;
+			detailsLoading.value = false;
+		}
 		return;
 	}
 	detailsLoading.value = true;
 	try {
 		if (typeof getQuotationDetails === "function") {
-			details.value = await getQuotationDetails(quotationName);
+			const nextDetails = await getQuotationDetails(quotationName);
+			if (seq !== undefined && seq !== statusSeq) return;
+			details.value = nextDetails;
 		}
 	} catch {
-		details.value = null;
+		if (seq === undefined || seq === statusSeq) details.value = null;
 	} finally {
-		detailsLoading.value = false;
+		if (seq === undefined || seq === statusSeq) detailsLoading.value = false;
 	}
 }
 
 async function refreshStatus() {
+	const seq = ++statusSeq;
 	try {
-		status.value = await quoteStatus(props.project);
-		await loadDetails(status.value?.quotation);
+		const nextStatus = await quoteStatus(props.project);
+		if (seq !== statusSeq) return;
+		status.value = nextStatus;
+		await loadDetails(nextStatus?.quotation, seq);
 	} catch (e) {
-		toast.error(e instanceof Error ? e.message : "Could not load quotation status");
+		if (seq === statusSeq) {
+			detailsLoading.value = false;
+			toast.error(e instanceof Error ? e.message : "Could not load quotation status");
+		}
 	}
 }
 async function onFlowActionDone() {
@@ -264,6 +302,34 @@ watch(
 	{ immediate: true }
 );
 watch(
+	() => props.info?.crm_deal,
+	async (dealId, prevDealId) => {
+		const seq = ++dealLookupSeq;
+		const cleanId = (dealId || "").trim();
+		if (!cleanId) {
+			resolvedDeal.value = null;
+		} else if (typeof getDealProjectPrefill === "function") {
+			try {
+				const prefill = await getDealProjectPrefill(cleanId);
+				if (seq !== dealLookupSeq) return;
+				const label = (
+					prefill.organization ||
+					prefill.lead_name ||
+					prefill.deal_label ||
+					cleanId
+				).trim();
+				resolvedDeal.value = { crm_deal: cleanId, label };
+			} catch {
+				if (seq === dealLookupSeq) resolvedDeal.value = null;
+			}
+		}
+		if (prevDealId !== undefined && dealId !== prevDealId) {
+			void refreshStatus();
+		}
+	},
+	{ immediate: true }
+);
+watch(
 	() => props.info?.transport_charges,
 	(v) => {
 		transport.value = v ?? 0;
@@ -280,10 +346,6 @@ async function saveField(fieldname: string, value: string | number): Promise<boo
 		toast.error(e instanceof Error ? e.message : "Save failed");
 		return false;
 	}
-}
-
-function saveCustomer(value: string | number | null) {
-	saveField("customer", value ? String(value) : "");
 }
 
 function queueTransportSave() {

@@ -16,13 +16,13 @@ class TestMembers(unittest.TestCase):
 		members, issues, _ = run(load("w01.json"))
 		got = sorted((m.panel, m.position, m.profile, m.length, m.angles) for m in members)
 		expected = [
-			("F1", "B", "E104156", 915.0, (45, 45)),
-			("F1", "T", "E104156", 915.0, (45, 45)),
-			("F1", "L", "E104156", 1220.0, (45, 45)),
-			("F1", "R", "E104156", 1220.0, (45, 45)),
+			("F1", "B", "E104156", 915.0, (45, 135)),
+			("F1", "T", "E104156", 915.0, (45, 135)),
+			("F1", "L", "E104156", 1220.0, (45, 135)),
+			("F1", "R", "E104156", 1220.0, (45, 135)),
 			("F1", "H", "E104159", 1172.0, (90, 90)),
-			*[(p, s, "E104160", 434.0, (45, 45)) for p in ("F1-S1", "F1-S2") for s in ("B", "T")],
-			*[(p, s, "E104160", 1184.0, (45, 45)) for p in ("F1-S1", "F1-S2") for s in ("L", "R")],
+			*[(p, s, "E104160", 434.0, (45, 135)) for p in ("F1-S1", "F1-S2") for s in ("B", "T")],
+			*[(p, s, "E104160", 1184.0, (45, 135)) for p in ("F1-S1", "F1-S2") for s in ("L", "R")],
 		]
 		self.assertEqual(got, sorted(expected))
 		self.assertEqual(issues, [])
@@ -233,14 +233,14 @@ class TestMemberRuleWhen(unittest.TestCase):
 		self.assertEqual(len(beads), 8)
 		self.assertEqual({m.profile for m in beads if m.path == "F1.0"}, {"E104161"})
 		self.assertEqual({m.profile for m in beads if m.path == "F1.1"}, {"CS4807"})
-		# CS400: glass 550 x 1160, clearance per side = 30 - 24 = 6 => opening 562 x 1172, default mitered (45, 45)
+		# CS400: glass 550 x 1160, clearance per side = 30 - 24 = 6 => opening 562 x 1172, default mitered (45, 135)
 		self.assertEqual(
 			sorted((m.position, m.length, m.angles) for m in beads if m.path == "F1.0"),
 			[
-				("B", 562.0, (45, 45)),
-				("L", 1172.0, (45, 45)),
-				("R", 1172.0, (45, 45)),
-				("T", 562.0, (45, 45)),
+				("B", 562.0, (45, 135)),
+				("L", 1172.0, (45, 135)),
+				("R", 1172.0, (45, 135)),
+				("T", 562.0, (45, 135)),
 			],
 		)
 

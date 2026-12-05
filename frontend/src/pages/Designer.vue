@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { Alert, Button, Tooltip, toast, useList } from "frappe-ui";
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from "vue";
 import { onBeforeRouteLeave, useRoute, useRouter } from "vue-router";
 import {
 	copyDesign,
 	getDesign,
 	getFenestrationDefaults,
+	getProjectDefaults,
 	saveDesign,
 	type CutAxis,
 	type SavedDesign,
@@ -13,12 +14,23 @@ import {
 import PropertiesPanel, { type Meta } from "@/components/PropertiesPanel.vue";
 import ResultsBar from "@/components/ResultsBar.vue";
 import Approx3DView from "@/components/Approx3DView.vue";
-import Window3DView from "@/components/Window3DView.vue";
+import DesignSummaryDrawer from "@/components/DesignSummaryDrawer.vue";
+import DesignWarningsDrawer from "@/components/DesignWarningsDrawer.vue";
+import SeriesSwitchModal from "@/components/SeriesSwitchModal.vue";
+type Window3DViewComponent = typeof import("@/components/Window3DView.vue").default;
+const Window3DView = defineAsyncComponent(() => import("@/components/Window3DView.vue"));
 import WindowCanvas from "@/components/WindowCanvas.vue";
 import SectionView from "@/components/SectionView.vue";
 import { generateElevationSvg } from "@/design/elevationSvg";
 import { EVA_CATALOG, type EvaCatalogItem } from "@/design/evaCatalog";
 import { layoutGeom } from "@/design/geometry";
+import {
+	clearSeriesProfileOverrides,
+	findCompatibleSeries,
+	parseSupportedProducts,
+	type SeriesCatalogEntry,
+	type SupportedProduct,
+} from "@/design/seriesSwitch";
 import { TEMPLATES } from "@/design/templates";
 import { typology } from "@/design/typology";
 import {
@@ -64,8 +76,33 @@ const refError = ref("");
 const viewSide = ref<"inside" | "outside">("inside");
 const viewMode = ref<"2d" | "3d" | "realistic3d">("2d");
 const sashesOpen = ref(false);
+const showDesignSummary = ref(false);
+const showWarningsDrawer = ref(false);
+const designLoadSeq = ref(0);
+const issueCounts = computed(() => {
+	const issues = store.result?.issues ?? [];
+	let errors = 0;
+	let warnings = 0;
+	for (const issue of issues) {
+		if (issue.severity === "error") errors++;
+		else warnings++;
+	}
+	return { errors, warnings, total: issues.length };
+});
+
+function toggleDesignSummary() {
+	const next = !showDesignSummary.value;
+	if (next) showWarningsDrawer.value = false;
+	showDesignSummary.value = next;
+}
+
+function toggleWarningsDrawer() {
+	const next = !showWarningsDrawer.value;
+	if (next) showDesignSummary.value = false;
+	showWarningsDrawer.value = next;
+}
 const approx3d = ref<InstanceType<typeof Approx3DView> | null>(null);
-const realistic3d = ref<InstanceType<typeof Window3DView> | null>(null);
+const realistic3d = ref<InstanceType<Window3DViewComponent> | null>(null);
 const evaToast = ref("");
 let evaToastTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -82,6 +119,7 @@ function toggle3DView(target: "3d" | "realistic3d") {
 		viewMode.value = "2d";
 	} else {
 		viewMode.value = target;
+		if (target !== "3d") sashesOpen.value = false;
 		activePalette.value = null;
 		specPopover.value.open = false;
 	}
@@ -591,21 +629,51 @@ function resolveDividerPopoverKind(
 	return null;
 }
 
-function warnIfSeriesUnsupportedTool(kind: string, id: string, designAfter: Design) {
-	const supported = store.seriesInfo?.supported_products ?? [];
-	if (!supported.length) return;
+const toolSeriesSwitchPrompt = ref<{
+	targetProduct: SupportedProduct;
+	candidates: SeriesCatalogEntry[];
+	onConfirm: (chosen: SeriesCatalogEntry) => void;
+} | null>(null);
+
+function confirmToolSeriesSwitch(chosen: SeriesCatalogEntry) {
+	const prompt = toolSeriesSwitchPrompt.value;
+	toolSeriesSwitchPrompt.value = null;
+	if (!prompt) return;
+	prompt.onConfirm(chosen);
+}
+
+function cancelToolSeriesSwitch() {
+	toolSeriesSwitchPrompt.value = null;
+}
+
+function requiredProductForTool(kind: string, id: string, designAfter: Design): SupportedProduct {
 	const isDoor =
 		id === "door-left" ||
 		id.toLowerCase() === "door panel" ||
-		(designAfter.frameConfig != null && designAfter.frameConfig !== "4-side");
-	const product =
-		kind === "sliding" || designAfter.isSliding
-			? isDoor
-				? "Sliding Door"
-				: "Sliding Window"
-			: isDoor
-			? "Door"
-			: "Window";
+		(designAfter.frameConfig != null && designAfter.frameConfig !== "4-side") ||
+		layoutGeom(designAfter).cells.some(
+			(c) => c.node.type === "sash" && c.node.sashConfig === "door"
+		);
+	if (kind === "sliding" || designAfter.isSliding) {
+		return isDoor ? "Sliding Door" : "Sliding Window";
+	}
+	return isDoor ? "Door" : "Window";
+}
+
+function activeSeriesSupportedProducts(): SupportedProduct[] {
+	const fromInfo = parseSupportedProducts(store.seriesInfo?.supported_products);
+	if (fromInfo.length) return fromInfo;
+	return (
+		seriesCatalog.value.find(
+			(s) => s.series === activeProfileSeries.value || s.version === store.seriesVersion
+		)?.supported_products ?? []
+	);
+}
+
+function warnIfSeriesUnsupportedTool(kind: string, id: string, designAfter: Design) {
+	const supported = activeSeriesSupportedProducts();
+	if (!supported.length) return;
+	const product = requiredProductForTool(kind, id, designAfter);
 	if (!supported.includes(product)) {
 		const seriesCode =
 			store.design.series || store.seriesVersion.split("-")[0] || "This series";
@@ -635,6 +703,36 @@ function applyToolToPath(kind: string, id: string, targetPath?: string, fromDrop
 	const gLabel = cellIdx >= 0 ? `G${cellIdx + 1}` : path;
 	const applied = buildToolAppliedDesign(store.design, kind, id, path, gLabel);
 	if (!applied) return;
+
+	const supported = activeSeriesSupportedProducts();
+	const product = requiredProductForTool(kind, id, applied.next);
+	if (supported.length && !supported.includes(product)) {
+		const candidates = findCompatibleSeries(
+			seriesCatalog.value,
+			product,
+			activeProfileSeries.value
+		);
+		if (candidates.length) {
+			activePalette.value = null;
+			toolSeriesSwitchPrompt.value = {
+				targetProduct: product,
+				candidates,
+				onConfirm: (chosen) => {
+					store.apply(() => clearSeriesProfileOverrides(applied.next));
+					store.setSeriesVersion(chosen.version);
+					store.select(applied.selectedPath);
+					showEvaToast(`Switched to ${chosen.series} · ${applied.toastMsg}`);
+					if (applied.promptSash && !fromDrop) {
+						propertiesPanel.value?.promptProfilePickers([
+							{ role: "sash", targetKey: path },
+						]);
+					}
+				},
+			};
+			return;
+		}
+	}
+
 	store.apply(() => applied.next);
 	activePalette.value = null;
 	store.select(applied.selectedPath);
@@ -679,17 +777,38 @@ function confirmReplaceDrop() {
 		openSpecPopover(popKind, "F1");
 		return;
 	}
-	let outcome: { selectedPath: string; toastMsg: string } = {
-		selectedPath: "F1",
-		toastMsg: `Replaced design with ${item.id}`,
-	};
-	store.apply((d) => {
-		const cleared = clearedDesignBase(d);
-		const built = buildToolAppliedDesign(cleared, item.kind, item.id, "F1", "G1");
-		if (!built) return cleared;
-		outcome = { selectedPath: built.selectedPath, toastMsg: built.toastMsg };
-		return built.next;
-	});
+	const cleared = clearedDesignBase(store.design);
+	const built = buildToolAppliedDesign(cleared, item.kind, item.id, "F1", "G1");
+	const nextDesign = built ? built.next : cleared;
+	const outcome = built
+		? { selectedPath: built.selectedPath, toastMsg: built.toastMsg }
+		: { selectedPath: "F1", toastMsg: `Replaced design with ${item.id}` };
+
+	const supported = activeSeriesSupportedProducts();
+	const product = requiredProductForTool(item.kind, item.id, nextDesign);
+	if (supported.length && !supported.includes(product)) {
+		const candidates = findCompatibleSeries(
+			seriesCatalog.value,
+			product,
+			activeProfileSeries.value
+		);
+		if (candidates.length) {
+			activePalette.value = null;
+			toolSeriesSwitchPrompt.value = {
+				targetProduct: product,
+				candidates,
+				onConfirm: (chosen) => {
+					store.apply(() => clearSeriesProfileOverrides(nextDesign));
+					store.setSeriesVersion(chosen.version);
+					store.select(outcome.selectedPath);
+					showEvaToast(`Switched to ${chosen.series} · ${outcome.toastMsg}`);
+				},
+			};
+			return;
+		}
+	}
+
+	store.apply(() => nextDesign);
 	activePalette.value = null;
 	store.select(outcome.selectedPath);
 	showEvaToast(outcome.toastMsg);
@@ -821,6 +940,14 @@ const leftCollapsed = ref(false);
 const splitCount = ref<2 | 3 | 4>(2);
 const splitEqMode = ref<"mullion" | "glass">("mullion");
 
+interface ProfileSeriesRow {
+	name: string;
+	series_code?: string;
+	series_name?: string;
+	system_type?: string;
+	supported_products?: string[] | string | null;
+}
+
 const versionList = useList<SeriesVersionRow>({
 	doctype: "Series Version",
 	fields: ["name", "series", "version_note", "docstatus"],
@@ -828,7 +955,34 @@ const versionList = useList<SeriesVersionRow>({
 	orderBy: "modified desc",
 	limit: 100,
 });
+const seriesMetaList = useList<ProfileSeriesRow>({
+	doctype: "Profile Series",
+	fields: ["name", "series_code", "system_type", "supported_products"],
+	limit: 200,
+});
 const seriesVersions = computed(() => versionList.data ?? []);
+const seriesCatalog = computed<SeriesCatalogEntry[]>(() => {
+	const metaBySeries = new Map<string, ProfileSeriesRow>();
+	for (const row of seriesMetaList.data ?? []) {
+		const key = row.series_code || row.name;
+		if (key) metaBySeries.set(key, row);
+	}
+	const out: SeriesCatalogEntry[] = [];
+	const seenSeries = new Set<string>();
+	for (const sv of seriesVersions.value) {
+		if (!sv.series || seenSeries.has(sv.series)) continue;
+		seenSeries.add(sv.series);
+		const metaRow = metaBySeries.get(sv.series);
+		out.push({
+			series: sv.series,
+			version: sv.name,
+			title: metaRow?.series_name,
+			system_type: metaRow?.system_type,
+			supported_products: parseSupportedProducts(metaRow?.supported_products),
+		});
+	}
+	return out;
+});
 const profileSeriesOptions = computed(() => {
 	const set = new Set<string>();
 	for (const sv of seriesVersions.value) {
@@ -932,8 +1086,26 @@ function parseJson<T>(v: T | string): T {
 	return typeof v === "string" ? JSON.parse(v) : v;
 }
 
+function withDefaultGlass<T extends Record<string, any>>(node: T, glassCode: string): T {
+	if (node.type === "split" && Array.isArray(node.children)) {
+		return {
+			...node,
+			children: node.children.map((child: Record<string, any>) =>
+				withDefaultGlass(child, glassCode)
+			),
+		};
+	}
+	if (node.type === "louver" || node.fan || node.itemType === "Panel") {
+		return node;
+	}
+	return { ...node, glass: glassCode };
+}
+
+const projectDefaultGlass = ref("");
+
 async function load(name: string | null) {
 	loadError.value = "";
+	projectDefaultGlass.value = "";
 	if (!name) {
 		justSaved.value = false;
 		loadedName = null;
@@ -941,19 +1113,47 @@ async function load(name: string | null) {
 		meta.value = { ref: "", qty: 1, floor: "", location: "" };
 		loading.value = true;
 		let defaults = { default_finish: "", default_price_structure: "" };
+		let projectDefaults: { default_finish?: string; default_glass?: string } = {};
 		try {
-			defaults = { ...defaults, ...(await getFenestrationDefaults()) };
+			try {
+				defaults = { ...defaults, ...(await getFenestrationDefaults()) };
+			} catch {
+				// Fall back to empty defaults so a failed defaults request does not leave the designer blank.
+			}
+			if (project.value && typeof getProjectDefaults === "function") {
+				try {
+					projectDefaults = await getProjectDefaults(project.value);
+				} catch {
+					// Fall back gracefully if project defaults lookup fails.
+				}
+			}
 			if (savedName.value) return;
 			const initialSv = String(
 				route.query.series_version || seriesVersions.value[0]?.name || ""
 			);
+			const initialFinish = projectDefaults.default_finish || defaults.default_finish || "";
+			const defaultGlass = projectDefaults.default_glass || "";
+			projectDefaultGlass.value = defaultGlass;
+			showDesignSummary.value = false;
+			showWarningsDrawer.value = false;
+			designLoadSeq.value++;
+			const tplDesign = (
+				TEMPLATES.find((t) => t.id === route.query.template) ??
+				TEMPLATES[TEMPLATES.length - 1]
+			).build(1200, 1200);
+			const initialDesign = defaultGlass
+				? {
+						...tplDesign,
+						root: withDefaultGlass(
+							tplDesign.root as Record<string, any>,
+							defaultGlass
+						) as typeof tplDesign.root,
+					}
+				: tplDesign;
 			store.reset(
-				(
-					TEMPLATES.find((t) => t.id === route.query.template) ??
-					TEMPLATES[TEMPLATES.length - 1]
-				).build(1200, 1200),
+				initialDesign,
 				initialSv,
-				defaults.default_finish ?? "",
+				initialFinish,
 				defaults.default_price_structure ?? ""
 			);
 			store.select(layoutGeom(store.design).cells[0]?.path ?? "F1");
@@ -974,6 +1174,9 @@ async function load(name: string | null) {
 			floor: doc.floor ?? "",
 			location: doc.location ?? "",
 		};
+		showDesignSummary.value = false;
+		showWarningsDrawer.value = false;
+		designLoadSeq.value++;
 		store.reset(
 			parseJson(doc.design_json),
 			doc.series_version,
@@ -991,6 +1194,15 @@ async function load(name: string | null) {
 	}
 }
 watch(savedName, load, { immediate: true });
+watch(
+	seriesVersions,
+	(versions) => {
+		if (!savedName.value && !loading.value && !store.seriesVersion && versions[0]?.name) {
+			store.setSeriesVersion(String(route.query.series_version || versions[0].name));
+		}
+	},
+	{ immediate: true }
+);
 // Sync so load's meta assignment lands before store.reset clears the flag.
 watch(meta, () => store.markDirty(), { deep: true, flush: "sync" });
 watch(
@@ -1237,10 +1449,55 @@ function deleteSelected() {
 
 const canResetPanel = computed(() => Boolean(selectedLeaf.value));
 
+function defaultFiveMmGlass(glasses?: string[]): string | undefined {
+	if (!glasses?.length) return undefined;
+	return (
+		glasses.find((c) => /^5mm\s*clear/i.test(c)) ??
+		glasses.find((c) => /^5(?!\s*\+)/i.test(c.trim()))
+	);
+}
+
+function replaceDefaultGlassNode(node: DesignNode, targetGlass: string): DesignNode {
+	if (node.type === "split") {
+		return {
+			...node,
+			children: node.children.map((c) => replaceDefaultGlassNode(c, targetGlass)),
+		};
+	}
+	return node.glass === "6CTG" ? { ...node, glass: targetGlass } : node;
+}
+
+watch(
+	() => store.seriesInfo?.glasses,
+	(glasses) => {
+		if (savedName.value || store.dirty) return;
+		if (projectDefaultGlass.value && (!glasses?.length || glasses.includes(projectDefaultGlass.value))) {
+			return;
+		}
+		const fiveMm = defaultFiveMmGlass(glasses);
+		if (!fiveMm || store.design.root === replaceDefaultGlassNode(store.design.root, fiveMm))
+			return;
+		const nextRoot = replaceDefaultGlassNode(store.design.root, fiveMm);
+		if (JSON.stringify(nextRoot) === JSON.stringify(store.design.root)) return;
+		store.reset(
+			{ ...store.design, root: nextRoot },
+			store.seriesVersion,
+			store.finish,
+			store.priceStructure
+		);
+	},
+	{ immediate: true }
+);
+
 function resetPanel() {
 	const leaf = selectedLeaf.value;
 	if (!leaf) return;
-	const defaultGlass = leaf.glass || store.seriesInfo?.glasses?.[0] || "6CTG";
+	const defaultGlass =
+		leaf.glass ||
+		projectDefaultGlass.value ||
+		defaultFiveMmGlass(store.seriesInfo?.glasses) ||
+		store.seriesInfo?.glasses?.[0] ||
+		"6CTG";
 	store.apply((d) =>
 		setLeaf(d, activeCellPath.value, { type: "fixed", glass: defaultGlass, bead: true })
 	);
@@ -1614,8 +1871,47 @@ function onSectionOpenProfilePicker(piece: { role?: string; panel?: string }) {
 				</button>
 			</div>
 
-			<!-- Right: Frappe Section, Cutting Sheet PDF, Save Design (blue primary) -->
+			<!-- Right: Warnings drawer toggle, Frappe Section, Cut Optimization PDF, Design Summary, Save Design -->
 			<div class="flex flex-1 items-center justify-end gap-2">
+				<Tooltip
+					:text="
+						issueCounts.total
+							? `${issueCounts.errors} errors, ${issueCounts.warnings} warnings`
+							: 'No warnings or errors'
+					"
+				>
+					<button
+						type="button"
+						aria-label="Design warnings and issues"
+						data-testid="design-warnings-btn"
+						:aria-pressed="showWarningsDrawer"
+						class="inline-flex h-8 items-center gap-1.5 rounded-[3px] px-2.5 text-[13px] font-medium transition"
+						:class="
+							showWarningsDrawer
+								? 'bg-[#e6effb] text-[#1a6fd4]'
+								: issueCounts.errors > 0
+								? 'bg-red-50 text-red-700 hover:bg-red-100'
+								: issueCounts.warnings > 0
+								? 'bg-amber-50 text-amber-800 hover:bg-amber-100'
+								: 'bg-[#f0f1f3] text-[#64748b] hover:bg-[#e4e6ea]'
+						"
+						@click="toggleWarningsDrawer"
+					>
+						<span class="lucide-alert-triangle size-4" aria-hidden="true" />
+						<span
+							v-if="issueCounts.total > 0"
+							data-testid="design-warnings-count"
+							class="rounded-full px-1.5 py-0.5 text-[11px] leading-none font-semibold tabular-nums"
+							:class="
+								issueCounts.errors > 0
+									? 'bg-red-600 text-white'
+									: 'bg-amber-500 text-white'
+							"
+						>
+							{{ issueCounts.total }}
+						</span>
+					</button>
+				</Tooltip>
 				<button
 					type="button"
 					aria-label="Section"
@@ -1633,14 +1929,14 @@ function onSectionOpenProfilePicker(piece: { role?: string; panel?: string }) {
 				<Tooltip
 					:text="
 						savedName
-							? 'Open Cutting Sheet PDF'
-							: 'Save design first to download Cutting Sheet PDF'
+							? 'Open Cut Optimization PDF'
+							: 'Save design first to download Cut Optimization PDF'
 					"
 				>
 					<Button
 						icon-left="lucide-file-text"
-						label="Cutting sheet"
-						aria-label="Cutting sheet"
+						label="Cut optimization"
+						aria-label="Cut optimization"
 						data-testid="designer-cutting-sheet"
 						variant="outline"
 						class="h-8 rounded-[3px] border-[#dcdfe4] bg-[#f0f1f3] text-[13px] font-medium text-[#2b2f36] hover:bg-[#e4e6ea]"
@@ -1649,6 +1945,21 @@ function onSectionOpenProfilePicker(piece: { role?: string; panel?: string }) {
 						target="_blank"
 					/>
 				</Tooltip>
+				<button
+					type="button"
+					aria-label="Design summary"
+					data-testid="design-summary-btn"
+					:aria-pressed="showDesignSummary"
+					class="inline-flex h-8 items-center gap-1.5 rounded-[3px] px-3 text-[13px] font-medium transition"
+					:class="
+						showDesignSummary
+							? 'bg-[#e6effb] text-[#1a6fd4]'
+							: 'bg-[#f0f1f3] text-[#2b2f36] hover:bg-[#e4e6ea]'
+					"
+					@click="toggleDesignSummary"
+				>
+					<span>Design summary</span>
+				</button>
 				<button
 					type="button"
 					:aria-label="showExitButton ? 'Exit' : 'Save'"
@@ -1687,15 +1998,22 @@ function onSectionOpenProfilePicker(piece: { role?: string; panel?: string }) {
 
 		<div class="flex min-h-0 flex-1 flex-col md:flex-row">
 			<!-- DOCKED LEFT ACCORDION RAIL (.left) + DOCKED SECONDARY DRAWER (.fly) -->
-			<PropertiesPanel
-				v-show="!leftCollapsed"
-				ref="propertiesPanel"
-				v-model:meta="meta"
-				:finishes="finishes"
-				:series-versions="seriesVersions"
-				:ref-error="refError"
-				:ref-readonly="!!savedName"
-			/>
+			<Transition name="eva-rail">
+				<div v-show="!leftCollapsed" class="eva-rail-shell shrink-0">
+					<div class="eva-rail-shell-inner min-h-0 min-w-0">
+						<PropertiesPanel
+							ref="propertiesPanel"
+							v-model:meta="meta"
+							:finishes="finishes"
+							:series-versions="seriesVersions"
+							:series-catalog="seriesCatalog"
+							:ref-error="refError"
+							:ref-readonly="!!savedName"
+							:design-load-seq="designLoadSeq"
+						/>
+					</div>
+				</div>
+			</Transition>
 
 			<main
 				ref="mainEl"
@@ -1712,7 +2030,7 @@ function onSectionOpenProfilePicker(piece: { role?: string; panel?: string }) {
 					<div
 						ref="fabDockRef"
 						data-testid="eva-fab-dock"
-						class="absolute top-3.5 left-3 z-20 flex flex-col gap-1 rounded-[4px] bg-white p-1.5 shadow-[0_1px_6px_rgba(0,0,0,0.2)]"
+						class="absolute top-3.5 left-3 z-30 flex flex-col gap-1 rounded-[4px] bg-white p-1.5 shadow-[0_1px_6px_rgba(0,0,0,0.2)]"
 					>
 						<Tooltip text="Divider (Mullions, Transoms & Grids)">
 							<button
@@ -1797,7 +2115,7 @@ function onSectionOpenProfilePicker(piece: { role?: string; panel?: string }) {
 						v-show="activePalette === 'divider'"
 						ref="dividerPaletteRef"
 						data-testid="eva-divider-palette"
-						class="absolute top-3.5 left-[70px] z-30 flex max-h-[calc(100%-36px)] w-[348px] flex-col overflow-hidden rounded-[4px] border border-[#dcdfe4] bg-white shadow-[0_4px_18px_rgba(0,0,0,0.18)]"
+						class="eva-popover-reveal absolute top-3.5 left-[70px] z-40 flex max-h-[calc(100%-36px)] w-[348px] flex-col overflow-hidden rounded-[4px] border border-[#dcdfe4] bg-white shadow-[0_4px_18px_rgba(0,0,0,0.18)]"
 					>
 						<div
 							class="flex items-center justify-between border-b border-[#f0f1f3] px-3 py-2.5"
@@ -1895,7 +2213,7 @@ function onSectionOpenProfilePicker(piece: { role?: string; panel?: string }) {
 						v-show="activePalette === 'designs'"
 						ref="designsPaletteRef"
 						data-testid="eva-designs-palette"
-						class="absolute top-3.5 left-[70px] z-30 flex max-h-[calc(100%-36px)] w-[348px] flex-col overflow-hidden rounded-[4px] border border-[#dcdfe4] bg-white shadow-[0_4px_18px_rgba(0,0,0,0.18)]"
+						class="eva-popover-reveal absolute top-3.5 left-[70px] z-40 flex max-h-[calc(100%-36px)] w-[348px] flex-col overflow-hidden rounded-[4px] border border-[#dcdfe4] bg-white shadow-[0_4px_18px_rgba(0,0,0,0.18)]"
 					>
 						<div
 							class="flex items-center justify-between border-b border-[#f0f1f3] px-3 py-2.5"
@@ -1980,220 +2298,224 @@ function onSectionOpenProfilePicker(piece: { role?: string; panel?: string }) {
 						"
 					>
 						<!-- RIGHT-SIDE EVA SPEC TOASTER (.rtoast) FOR MULLION / TRANSOM / CUSTOM DIVIDER / GRID -->
-						<div
-							v-if="specPopover.open"
-							data-testid="eva-divider-spec-popover"
-							class="absolute top-4 right-16 z-30 flex w-[300px] flex-col gap-3 rounded-[4px] border border-[#dcdfe4] bg-white p-3.5 shadow-[0_4px_18px_rgba(0,0,0,0.18)]"
-						>
+						<Transition name="eva-pop">
 							<div
-								class="flex items-center justify-between border-b border-[#f0f1f3] pb-2"
+								v-if="specPopover.open"
+								data-testid="eva-divider-spec-popover"
+								class="absolute top-4 right-16 z-40 flex w-[300px] flex-col gap-3 rounded-[4px] border border-[#dcdfe4] bg-white p-3.5 shadow-[0_4px_18px_rgba(0,0,0,0.18)]"
 							>
-								<span class="text-[14px] font-semibold text-[#2b2f36]">
-									{{
-										specPopover.kind === "grid"
-											? "Grid Specifications"
-											: specPopover.kind === "transom"
-											? "Transom Specification"
-											: specPopover.kind === "mullion"
-											? "Mullion Specification"
-											: "Custom Divider Specification"
-									}}
-								</span>
-								<button
-									type="button"
-									class="rounded p-0.5 text-[#555] hover:bg-[#f0f1f3]"
-									@click="specPopover.open = false"
-								>
-									✕
-								</button>
-							</div>
-							<template v-if="specPopover.kind === 'grid'">
 								<div
-									class="rounded-[4px] border border-[#e3e7ee] bg-[#f7f8fa] px-2.5 py-2 text-[11.5px] text-[#4b5563]"
+									class="flex items-center justify-between border-b border-[#f0f1f3] pb-2"
 								>
-									<div class="font-semibold text-[#2b2f36]">
-										Surface Glazing Grid
-									</div>
-									Sits on top of the selected glass/sash — glass stays 1 uncut
-									pane.
-								</div>
-								<div class="space-y-1">
-									<label class="block text-[12px] font-medium text-[#2b2f36]"
-										>No. of Vertical Divisions
-										<span class="text-red-500">*</span></label
-									>
-									<input
-										v-model.number="specPopover.gridV"
-										type="number"
-										min="1"
-										max="6"
-										class="h-[36px] w-full rounded-[3px] border border-[#cfd4da] bg-white px-2.5 text-[13px] font-medium"
-									/>
-								</div>
-								<div class="space-y-1">
-									<label class="block text-[12px] font-medium text-[#2b2f36]"
-										>No. of Horizontal Divisions
-										<span class="text-red-500">*</span></label
-									>
-									<input
-										v-model.number="specPopover.gridH"
-										type="number"
-										min="1"
-										max="6"
-										class="h-[36px] w-full rounded-[3px] border border-[#cfd4da] bg-white px-2.5 text-[13px] font-medium"
-									/>
-								</div>
-								<div class="space-y-1">
-									<label class="block text-[12px] font-medium text-[#2b2f36]"
-										>Junction Arrangement</label
-									>
-									<select
-										v-model="specPopover.gridJunc"
-										class="h-[36px] w-full rounded-[3px] border border-[#cfd4da] bg-white px-2.5 text-[13px]"
-									>
-										<option value="Vertical dividers in full">
-											Vertical dividers in full
-										</option>
-										<option value="Horizontal dividers in full">
-											Horizontal dividers in full
-										</option>
-									</select>
-								</div>
-								<button
-									v-if="specHasExistingGrid"
-									type="button"
-									class="text-left text-[12px] font-medium text-red-600 hover:underline"
-									@click="removeSpecGrid"
-								>
-									Remove Grid from selected cells
-								</button>
-							</template>
-							<template v-else>
-								<div v-if="specPopover.kind === 'custom'" class="space-y-1">
-									<span class="text-[12px] font-medium text-[#2b2f36]"
-										>Direction</span
-									>
-									<div
-										class="grid grid-cols-2 gap-1 rounded-[4px] bg-[#f0f1f3] p-0.5 text-xs"
-									>
-										<button
-											type="button"
-											class="rounded-[3px] py-1.5 font-medium"
-											:class="
-												specPopover.dir === 'v'
-													? 'bg-white text-[#1a6fd4] shadow-2xs'
-													: 'text-[#555]'
-											"
-											@click="specPopover.dir = 'v'"
-										>
-											Vertical (Mullion)
-										</button>
-										<button
-											type="button"
-											class="rounded-[3px] py-1.5 font-medium"
-											:class="
-												specPopover.dir === 'h'
-													? 'bg-white text-[#1a6fd4] shadow-2xs'
-													: 'text-[#555]'
-											"
-											@click="specPopover.dir = 'h'"
-										>
-											Horizontal (Transom)
-										</button>
-									</div>
-								</div>
-								<div class="space-y-1">
-									<label class="block text-[12px] font-medium text-[#2b2f36]"
-										>No. of
+									<span class="text-[14px] font-semibold text-[#2b2f36]">
 										{{
-											specPopover.dir === "h" ? "Transoms" : "Mullions"
-										}}</label
+											specPopover.kind === "grid"
+												? "Grid Specifications"
+												: specPopover.kind === "transom"
+												? "Transom Specification"
+												: specPopover.kind === "mullion"
+												? "Mullion Specification"
+												: "Custom Divider Specification"
+										}}
+									</span>
+									<button
+										type="button"
+										class="rounded p-0.5 text-[#555] hover:bg-[#f0f1f3]"
+										@click="specPopover.open = false"
 									>
-									<input
-										v-model.number="specPopover.count"
-										type="number"
-										min="1"
-										max="6"
-										class="h-[36px] w-full rounded-[3px] border border-[#cfd4da] bg-white px-2.5 text-[13px] font-medium"
-									/>
+										✕
+									</button>
 								</div>
-								<div class="space-y-1">
-									<span class="text-[12px] font-medium text-[#2b2f36]"
-										>Equalization Mode</span
-									>
+								<template v-if="specPopover.kind === 'grid'">
 									<div
-										class="grid grid-cols-2 gap-1 rounded-[4px] bg-[#f0f1f3] p-0.5 text-xs"
+										class="rounded-[4px] border border-[#e3e7ee] bg-[#f7f8fa] px-2.5 py-2 text-[11.5px] text-[#4b5563]"
 									>
-										<button
-											type="button"
-											class="rounded-[3px] py-1.5 font-medium"
-											:class="
-												specPopover.eqMode === 'mullion'
-													? 'bg-white text-[#1a6fd4] shadow-2xs'
-													: 'text-[#555]'
-											"
-											@click="specPopover.eqMode = 'mullion'"
+										<div class="font-semibold text-[#2b2f36]">
+											Surface Glazing Grid
+										</div>
+										Sits on top of the selected glass/sash — glass stays 1
+										uncut pane.
+									</div>
+									<div class="space-y-1">
+										<label class="block text-[12px] font-medium text-[#2b2f36]"
+											>No. of Vertical Divisions
+											<span class="text-red-500">*</span></label
 										>
-											Mullion Eq.
-										</button>
-										<button
-											type="button"
-											class="rounded-[3px] py-1.5 font-medium"
-											:class="
-												specPopover.eqMode === 'glass'
-													? 'bg-white text-[#1a6fd4] shadow-2xs'
-													: 'text-[#555]'
-											"
-											@click="specPopover.eqMode = 'glass'"
+										<input
+											v-model.number="specPopover.gridV"
+											type="number"
+											min="1"
+											max="6"
+											class="h-[36px] w-full rounded-[3px] border border-[#cfd4da] bg-white px-2.5 text-[13px] font-medium"
+										/>
+									</div>
+									<div class="space-y-1">
+										<label class="block text-[12px] font-medium text-[#2b2f36]"
+											>No. of Horizontal Divisions
+											<span class="text-red-500">*</span></label
 										>
-											Equal Glass
+										<input
+											v-model.number="specPopover.gridH"
+											type="number"
+											min="1"
+											max="6"
+											class="h-[36px] w-full rounded-[3px] border border-[#cfd4da] bg-white px-2.5 text-[13px] font-medium"
+										/>
+									</div>
+									<div class="space-y-1">
+										<label class="block text-[12px] font-medium text-[#2b2f36]"
+											>Junction Arrangement</label
+										>
+										<select
+											v-model="specPopover.gridJunc"
+											class="h-[36px] w-full rounded-[3px] border border-[#cfd4da] bg-white px-2.5 text-[13px]"
+										>
+											<option value="Vertical dividers in full">
+												Vertical dividers in full
+											</option>
+											<option value="Horizontal dividers in full">
+												Horizontal dividers in full
+											</option>
+										</select>
+									</div>
+									<button
+										v-if="specHasExistingGrid"
+										type="button"
+										class="text-left text-[12px] font-medium text-red-600 hover:underline"
+										@click="removeSpecGrid"
+									>
+										Remove Grid from selected cells
+									</button>
+								</template>
+								<template v-else>
+									<div v-if="specPopover.kind === 'custom'" class="space-y-1">
+										<span class="text-[12px] font-medium text-[#2b2f36]"
+											>Direction</span
+										>
+										<div
+											class="grid grid-cols-2 gap-1 rounded-[4px] bg-[#f0f1f3] p-0.5 text-xs"
+										>
+											<button
+												type="button"
+												class="rounded-[3px] py-1.5 font-medium"
+												:class="
+													specPopover.dir === 'v'
+														? 'bg-white text-[#1a6fd4] shadow-2xs'
+														: 'text-[#555]'
+												"
+												@click="specPopover.dir = 'v'"
+											>
+												Vertical (Mullion)
+											</button>
+											<button
+												type="button"
+												class="rounded-[3px] py-1.5 font-medium"
+												:class="
+													specPopover.dir === 'h'
+														? 'bg-white text-[#1a6fd4] shadow-2xs'
+														: 'text-[#555]'
+												"
+												@click="specPopover.dir = 'h'"
+											>
+												Horizontal (Transom)
+											</button>
+										</div>
+									</div>
+									<div class="space-y-1">
+										<label class="block text-[12px] font-medium text-[#2b2f36]"
+											>No. of
+											{{
+												specPopover.dir === "h" ? "Transoms" : "Mullions"
+											}}</label
+										>
+										<input
+											v-model.number="specPopover.count"
+											type="number"
+											min="1"
+											max="6"
+											class="h-[36px] w-full rounded-[3px] border border-[#cfd4da] bg-white px-2.5 text-[13px] font-medium"
+										/>
+									</div>
+									<div class="space-y-1">
+										<span class="text-[12px] font-medium text-[#2b2f36]"
+											>Equalization Mode</span
+										>
+										<div
+											class="grid grid-cols-2 gap-1 rounded-[4px] bg-[#f0f1f3] p-0.5 text-xs"
+										>
+											<button
+												type="button"
+												class="rounded-[3px] py-1.5 font-medium"
+												:class="
+													specPopover.eqMode === 'mullion'
+														? 'bg-white text-[#1a6fd4] shadow-2xs'
+														: 'text-[#555]'
+												"
+												@click="specPopover.eqMode = 'mullion'"
+											>
+												Mullion Eq.
+											</button>
+											<button
+												type="button"
+												class="rounded-[3px] py-1.5 font-medium"
+												:class="
+													specPopover.eqMode === 'glass'
+														? 'bg-white text-[#1a6fd4] shadow-2xs'
+														: 'text-[#555]'
+												"
+												@click="specPopover.eqMode = 'glass'"
+											>
+												Equal Glass
+											</button>
+										</div>
+									</div>
+								</template>
+								<div v-if="allCells.length > 1" class="space-y-1">
+									<span class="text-[12px] font-medium text-[#2b2f36]"
+										>Apply to cells</span
+									>
+									<div class="flex flex-wrap gap-1.5">
+										<button
+											v-for="(c, idx) in allCells"
+											:key="c.path"
+											type="button"
+											class="rounded-[3px] border px-2 py-0.5 text-xs font-semibold transition"
+											:class="
+												specPopover.cellPaths.includes(c.path)
+													? 'border-[#1a6fd4] bg-[#e6effb] text-[#1a6fd4]'
+													: 'border-[#cfd4da] bg-white text-[#555]'
+											"
+											@click="toggleSpecCell(c.path)"
+										>
+											G{{ idx + 1 }}
 										</button>
 									</div>
 								</div>
-							</template>
-							<div v-if="allCells.length > 1" class="space-y-1">
-								<span class="text-[12px] font-medium text-[#2b2f36]"
-									>Apply to cells</span
+								<div
+									class="flex justify-end gap-2 border-t border-[#f0f1f3] pt-2.5"
 								>
-								<div class="flex flex-wrap gap-1.5">
 									<button
-										v-for="(c, idx) in allCells"
-										:key="c.path"
 										type="button"
-										class="rounded-[3px] border px-2 py-0.5 text-xs font-semibold transition"
-										:class="
-											specPopover.cellPaths.includes(c.path)
-												? 'border-[#1a6fd4] bg-[#e6effb] text-[#1a6fd4]'
-												: 'border-[#cfd4da] bg-white text-[#555]'
-										"
-										@click="toggleSpecCell(c.path)"
+										class="rounded-[3px] px-3 py-1.5 text-[13px] font-medium text-[#444] hover:bg-[#f0f1f3]"
+										@click="specPopover.open = false"
 									>
-										G{{ idx + 1 }}
+										Cancel
+									</button>
+									<button
+										type="button"
+										class="rounded-[3px] bg-[#1a6fd4] px-3.5 py-1.5 text-[13px] font-semibold text-white hover:bg-[#155db3]"
+										@click="applySpecPopover"
+									>
+										Confirm
 									</button>
 								</div>
 							</div>
-							<div class="flex justify-end gap-2 border-t border-[#f0f1f3] pt-2.5">
-								<button
-									type="button"
-									class="rounded-[3px] px-3 py-1.5 text-[13px] font-medium text-[#444] hover:bg-[#f0f1f3]"
-									@click="specPopover.open = false"
-								>
-									Cancel
-								</button>
-								<button
-									type="button"
-									class="rounded-[3px] bg-[#1a6fd4] px-3.5 py-1.5 text-[13px] font-semibold text-white hover:bg-[#155db3]"
-									@click="applySpecPopover"
-								>
-									Confirm
-								</button>
-							</div>
-						</div>
+						</Transition>
 
 						<!-- TOP-RIGHT CIRCULAR .vbar BUTTONS (Approx 3D, Open Sashes, Realistic 3D DXF) -->
 						<div
 							data-testid="eva-3d-fabs"
-							class="absolute top-3.5 right-3.5 z-20 flex flex-col gap-2"
+							class="absolute top-3.5 right-3.5 z-30 flex flex-col gap-2"
 						>
 							<Tooltip
 								:text="
@@ -2257,19 +2579,21 @@ function onSectionOpenProfilePicker(piece: { role?: string; panel?: string }) {
 						</div>
 
 						<!-- BOTTOM TOAST (Prototype dark pill, e.g. 'Applied Right Openable to G2') -->
-						<div
-							v-if="evaToast"
-							class="pointer-events-none absolute bottom-3.5 left-1/2 z-30 -translate-x-1/2 rounded-[4px] bg-[#1e293b] px-3.5 py-1.5 text-[12px] font-medium text-white shadow-lg"
-						>
-							{{ evaToast }}
-						</div>
+						<Transition name="eva-toast">
+							<div
+								v-if="evaToast"
+								class="pointer-events-none absolute bottom-3.5 left-1/2 z-40 -translate-x-1/2 rounded-[4px] bg-[#1e293b] px-3.5 py-1.5 text-[12px] font-medium text-white shadow-lg"
+							>
+								{{ evaToast }}
+							</div>
+						</Transition>
 
 						<!-- BOTTOM-LEFT BOXY INSIDE | OUTSIDE SWITCH (aligned with left FAB dock) -->
 						<div
 							data-testid="eva-side-pill"
 							role="group"
 							aria-label="View"
-							class="absolute bottom-3.5 left-3 z-20 flex rounded-[4px] border border-[#dcdfe4] bg-white p-1 shadow-[0_1px_6px_rgba(0,0,0,0.16)]"
+							class="absolute bottom-3.5 left-3 z-30 flex rounded-[4px] border border-[#dcdfe4] bg-white p-1 shadow-[0_1px_6px_rgba(0,0,0,0.16)]"
 						>
 							<span
 								aria-hidden="true"
@@ -2329,7 +2653,7 @@ function onSectionOpenProfilePicker(piece: { role?: string; panel?: string }) {
 							:design="store.design"
 							:selected-path="store.selectedPath"
 							:side="viewSide"
-							:sashes-open="sashesOpen"
+							:sashes-open="false"
 							:finish-color="finishColor"
 							:outside-finish-color="outsideFinishColor"
 							:finish-name="finishName"
@@ -2384,32 +2708,55 @@ function onSectionOpenProfilePicker(piece: { role?: string; panel?: string }) {
 						/>
 					</div>
 
-					<div
-						v-if="sectionOn && store.seriesVersion"
-						data-testid="section-split-pane"
-						class="flex h-full min-h-[42vh] min-w-0 flex-1 overflow-hidden md:min-h-0"
-					>
-						<SectionView
-							v-model:axis="cutAxis"
-							class="h-full w-full flex-1"
-							:design="store.design"
-							:series-version="store.seriesVersion"
-							:at="cutAt[cutAxis]"
-							:selected-path="store.selectedPath"
-							@cut="onSnapped"
-							@update:section-map="onUpdateSectionMap"
-							@update:grill="onUpdateGrill"
-							@update:mirror-sync="store.setMirrorSync"
-							@update:compact-glass="store.setCompactGlass"
-							@update:section-viewport="(ax, vp) => store.setSectionViewport(ax, vp)"
-							@open-profile-picker="onSectionOpenProfilePicker"
-							@profile-orientation-updated="
-								propertiesPanel?.refreshProfileCatalog?.()
-							"
-							@select="store.select"
-						/>
-					</div>
+					<Transition name="eva-panel-in">
+						<div
+							v-if="sectionOn && store.seriesVersion"
+							data-testid="section-split-pane"
+							class="flex h-full min-h-[42vh] min-w-0 flex-1 overflow-hidden md:min-h-0"
+						>
+							<SectionView
+								v-model:axis="cutAxis"
+								class="h-full w-full flex-1"
+								:design="store.design"
+								:series-version="store.seriesVersion"
+								:at="cutAt[cutAxis]"
+								:selected-path="store.selectedPath"
+								@cut="onSnapped"
+								@update:section-map="onUpdateSectionMap"
+								@update:grill="onUpdateGrill"
+								@update:mirror-sync="store.setMirrorSync"
+								@update:compact-glass="store.setCompactGlass"
+								@update:section-viewport="
+									(ax, vp) => store.setSectionViewport(ax, vp)
+								"
+								@open-profile-picker="onSectionOpenProfilePicker"
+								@profile-orientation-updated="
+									propertiesPanel?.refreshProfileCatalog?.()
+								"
+								@select="store.select"
+							/>
+						</div>
+					</Transition>
 				</template>
+				<Transition name="eva-slide-right" mode="out-in">
+					<DesignSummaryDrawer
+						v-if="showDesignSummary"
+						key="summary"
+						:design="store.design"
+						:result="store.result"
+						:design-ref="meta.ref"
+						:series-version="store.seriesVersion"
+						:finish-name="finishName"
+						@close="showDesignSummary = false"
+					/>
+					<DesignWarningsDrawer
+						v-else-if="showWarningsDrawer"
+						key="warnings"
+						:issues="store.result?.issues ?? []"
+						@select-path="store.select($event)"
+						@close="showWarningsDrawer = false"
+					/>
+				</Transition>
 			</main>
 		</div>
 		<div
@@ -2468,6 +2815,127 @@ function onSectionOpenProfilePicker(piece: { role?: string; panel?: string }) {
 				</div>
 			</div>
 		</div>
+		<SeriesSwitchModal
+			:open="!!toolSeriesSwitchPrompt"
+			:current-series="activeProfileSeries"
+			:target-product="toolSeriesSwitchPrompt?.targetProduct ?? 'Door'"
+			:candidates="toolSeriesSwitchPrompt?.candidates ?? []"
+			@confirm="confirmToolSeriesSwitch"
+			@cancel="cancelToolSeriesSwitch"
+		/>
 		<ResultsBar />
 	</div>
 </template>
+
+<style scoped>
+.eva-popover-reveal {
+	animation: evaPopoverIn 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+	transform-origin: top left;
+}
+
+@keyframes evaPopoverIn {
+	from {
+		opacity: 0;
+		transform: translateX(-10px) scale(0.97);
+	}
+	to {
+		opacity: 1;
+		transform: translateX(0) scale(1);
+	}
+}
+
+.eva-rail-shell {
+	display: grid;
+	grid-template-columns: 1fr;
+}
+
+.eva-rail-shell-inner {
+	display: flex;
+	overflow: hidden;
+}
+
+.eva-rail-enter-active,
+.eva-rail-leave-active {
+	transition: grid-template-columns 240ms cubic-bezier(0.22, 1, 0.36, 1),
+		grid-template-rows 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (min-width: 768px) {
+	.eva-rail-enter-from,
+	.eva-rail-leave-to {
+		grid-template-columns: 0fr;
+	}
+}
+
+@media (max-width: 767px) {
+	.eva-rail-shell {
+		grid-template-rows: 1fr;
+	}
+	.eva-rail-enter-from,
+	.eva-rail-leave-to {
+		grid-template-rows: 0fr;
+	}
+}
+
+.eva-pop-enter-active,
+.eva-pop-leave-active {
+	transition: opacity 180ms ease, transform 210ms cubic-bezier(0.22, 1, 0.36, 1);
+	transform-origin: top right;
+}
+
+.eva-pop-enter-from,
+.eva-pop-leave-to {
+	opacity: 0;
+	transform: translateY(-6px) scale(0.97);
+}
+
+.eva-slide-right-enter-active,
+.eva-slide-right-leave-active {
+	transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.eva-slide-right-enter-from,
+.eva-slide-right-leave-to {
+	transform: translateX(100%);
+}
+
+.eva-panel-in-enter-active,
+.eva-panel-in-leave-active {
+	transition: opacity 200ms ease, transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.eva-panel-in-enter-from,
+.eva-panel-in-leave-to {
+	opacity: 0;
+	transform: translateX(18px);
+}
+
+.eva-toast-enter-active,
+.eva-toast-leave-active {
+	transition: opacity 180ms ease, transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.eva-toast-enter-from,
+.eva-toast-leave-to {
+	opacity: 0;
+	transform: translate(-50%, 8px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.eva-popover-reveal {
+		animation: none;
+	}
+	.eva-rail-enter-active,
+	.eva-rail-leave-active,
+	.eva-pop-enter-active,
+	.eva-pop-leave-active,
+	.eva-slide-right-enter-active,
+	.eva-slide-right-leave-active,
+	.eva-panel-in-enter-active,
+	.eva-panel-in-leave-active,
+	.eva-toast-enter-active,
+	.eva-toast-leave-active {
+		transition: none;
+	}
+}
+</style>

@@ -34,6 +34,9 @@ class CostHead:
 	base: str = ""
 	condition: str = ""
 	include_in_total: bool = True
+	visibility: str = "Do not show in Quote"
+	affect_on_total: str = "Increase"
+	user_rights: str = ""
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,9 @@ class PriceLine:
 	label: str
 	amount: float
 	include_in_total: bool = True
+	visibility: str = "Do not show in Quote"
+	affect_on_total: str = "Increase"
+	user_rights: str = ""
 
 
 @dataclass
@@ -89,9 +95,25 @@ def price(result: EngineResult, snapshot: SeriesSnapshot, pricing: PricingInput)
 			raise RuleError(f"{head.key}: duplicate or reserved cost head key")
 		seen.add(head.key)
 		active = not head.condition or bool(evaluate(head.condition, variables, head.key))
-		amount = round(_amount(head, variables, active), 2)
+		raw = _amount(head, variables, active)
+		affect = head.affect_on_total or "Increase"
+		if affect not in ("Increase", "Decrease"):
+			raise RuleError(f"{head.key}: unknown affect_on_total {affect!r}")
+		if head.include_in_total and affect == "Decrease":
+			raw = -abs(raw)
+		amount = round(raw, 2)
 		variables[head.key] = amount
-		lines.append(PriceLine(head.key, head.label, amount, head.include_in_total))
+		lines.append(
+			PriceLine(
+				head.key,
+				head.label,
+				amount,
+				head.include_in_total,
+				head.visibility or "Do not show in Quote",
+				affect,
+				head.user_rights or "",
+			)
+		)
 		if active and head.rate > 0 and head.calc in PERIMETER_KINDS:
 			issues += _perimeter_warnings(head, perimeters, warned)
 	unit_price = round(sum(line.amount for line in lines if line.include_in_total), 2)
@@ -181,7 +203,11 @@ def _amount(head: CostHead, variables: dict, active: bool) -> float:
 
 def _base(head: CostHead, variables: dict) -> float:
 	total = 0.0
+	seen_bases: set[str] = set()
 	for key in (k.strip() for k in head.base.split(",") if k.strip()):
+		if key in seen_bases:
+			continue
+		seen_bases.add(key)
 		if key not in variables or key in _RESERVED:
 			raise RuleError(f"{head.key}: base '{key}' is not an earlier cost head")
 		total += variables[key]

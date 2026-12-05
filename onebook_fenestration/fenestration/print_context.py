@@ -2,7 +2,8 @@ import json
 import re
 
 import frappe
-from frappe.utils import escape_html, flt
+from frappe import _
+from frappe.utils import cint, escape_html, flt
 
 from onebook_fenestration.engine import compute
 from onebook_fenestration.engine.layout import layout
@@ -231,20 +232,72 @@ def _address_details(address: str) -> dict:
 	}
 
 
+def _safe_address_html(raw: str | None) -> str:
+	if not raw:
+		return ""
+	parts = re.split(r"(?:<br\s*/?>|\r?\n)+", str(raw), flags=re.IGNORECASE)
+	return "<br>".join(escape_html(p.strip()) for p in parts if p.strip())
+
+
 def quote_totals(doc, rows: list[dict]) -> dict:
 	"""Summary figures for the quotation total table, all taken from the Quotation itself."""
 	lines = [item for item in doc.items if item.item_code != TRANSPORT_ITEM]
-	area = sum(row["area_sqft"] * row["qty"] for row in rows)
+	area = sum(row["area_sqft"] * flt(row["qty"]) for row in rows)
+	disable_rt = cint(doc.get("disable_rounded_total"))
+	raw_rt = flt(doc.get("rounded_total"))
+	raw_adj = flt(doc.get("rounding_adjustment"))
+	if disable_rt or (raw_rt == 0 and flt(doc.grand_total) != 0 and raw_adj == 0):
+		grand_total = flt(doc.grand_total)
+		rounding_adjustment = 0.0
+	else:
+		grand_total = raw_rt or flt(doc.grand_total)
+		rounding_adjustment = raw_adj
+	matched_designs = {row.get("name_id") for row in rows if row.get("name_id")}
+	extra_items = [
+		{
+			"idx": item.idx,
+			"item_code": escape_html(item.item_code or ""),
+			"item_name": escape_html(item.item_name or item.item_code or ""),
+			"description": escape_html(re.sub(r"<[^>]+>", " ", str(item.description or "")).strip()),
+			"qty": flt(item.qty),
+			"uom": escape_html(item.uom or item.stock_uom or "Nos"),
+			"rate": flt(item.rate),
+			"amount": flt(item.amount),
+		}
+		for item in lines
+		if not item.fen_window_design or item.fen_window_design not in matched_designs
+	]
+	tax_lines = [
+		{
+			"description": escape_html(re.sub(r"<[^>]+>", "", str(t.description or "Tax")).strip() or "Tax"),
+			"rate": flt(t.rate),
+			"tax_amount": flt(t.tax_amount),
+		}
+		for t in (doc.get("taxes") or [])
+		if flt(t.tax_amount) or flt(t.rate)
+	]
+	party_display = (doc.get("customer_name") or "").strip()
+	if not party_display and doc.get("quotation_to") == "CRM Deal" and doc.get("party_name"):
+		from onebook_fenestration.crm.quotation import get_deal_display_details
+
+		party_display = get_deal_display_details(doc.party_name).get("deal_display_name") or doc.party_name
 	return {
-		"windows": sum(item.qty for item in lines),
+		"windows": sum(flt(item.qty) for item in lines),
+		"window_qty": sum(flt(row["qty"]) for row in rows),
 		"area_sqft": round(area, 3),
 		"basic_value": sum(flt(item.amount) for item in lines),
 		"transport": sum(flt(item.amount) for item in doc.items if item.item_code == TRANSPORT_ITEM),
+		"discount_amount": flt(doc.get("discount_amount")),
 		"project_cost": flt(doc.net_total),
 		"gst": flt(doc.total_taxes_and_charges),
-		"rounding_adjustment": flt(doc.rounding_adjustment),
-		"grand_total": flt(doc.rounded_total or doc.grand_total),
+		"tax_lines": tax_lines,
+		"rounding_adjustment": rounding_adjustment,
+		"grand_total": grand_total,
 		"avg_rate": round(flt(doc.net_total) / area, 2) if area else 0,
+		"avg_rate_incl_gst": round(grand_total / area, 2) if area else 0,
+		"extra_items": extra_items,
+		"party_display": escape_html(party_display or doc.get("party_name") or ""),
+		"address_display_html": _safe_address_html(doc.get("address_display")),
 	}
 
 
@@ -255,12 +308,149 @@ def _quoted_row(item) -> dict | None:
 		return None
 	row = _row(design)
 	row.update(
-		qty=item.qty,
+		name_id=design.name,
+		qty=flt(item.qty or 0),
 		unit_price=flt(item.rate),
 		value=flt(item.amount),
 		rate_per_sqft=round(flt(item.rate) / row["area_sqft"], 2) if row["area_sqft"] else 0,
 	)
 	return row
+
+
+ROLE_LABELS = {
+	"frame": "Outer",
+	"sash": "Sash",
+	"mullion": "Mullion",
+	"transom": "Transom",
+	"bead": "Bead",
+	"track": "Track",
+	"threshold": "Threshold",
+	"glass_adaptor": "Adaptor",
+}
+ACCESSORY_KEYWORDS = (
+	("Handle Type", ("HANDLE", "COCKSPUR")),
+	("Friction", ("FRICTION",)),
+	("Locking Hardware", ("ESPAG", "LOCK", "MULTIPOINT", "CREMONE", "CYLINDER", "SHOOTBOLT", "BOLT", "STRIKER")),
+	("Hinge", ("HINGE",)),
+	("Roller", ("ROLLER", "WHEEL")),
+	("Arm Restrictor", ("RESTRICTOR", "LIMITER")),
+	("Closer", ("CLOSER",)),
+)
+
+
+def _node_has_mesh(node) -> bool:
+	if not isinstance(node, dict):
+		return False
+	if node.get("type") == "mesh" or bool(node.get("mesh")) or bool(node.get("flymesh")):
+		return True
+	if "mesh" in str(node.get("sashConfig") or "").lower():
+		return True
+	return any(_node_has_mesh(child) for child in (node.get("children") or []))
+
+
+def _format_floor_location(floor: str | None, location: str | None) -> str:
+	fl = (floor or "").strip()
+	loc = (location or "").strip()
+	if fl and "floor" not in fl.lower():
+		fl = f"Floor {fl}"
+	if fl and loc:
+		return escape_html(f"{fl} - {loc}")
+	return escape_html(fl or loc)
+
+
+def _format_glass_spec(cells, result_glass: list[dict], snapshot) -> str:
+	pane_codes: list[str] = [cell.node.get("glass") or "" for cell in cells if cell.node.get("glass")]
+	if not pane_codes:
+		pane_codes = [pane.get("glass") or "" for pane in result_glass if pane.get("glass")]
+	if not pane_codes:
+		return ""
+	by_code: dict[str, list[int]] = {}
+	for idx, code in enumerate(pane_codes, 1):
+		by_code.setdefault(code, []).append(idx)
+	parts = []
+	for code, idxs in by_code.items():
+		label = snapshot.glasses[code].name if code in snapshot.glasses else code
+		idx_str = ",".join(str(i) for i in idxs)
+		parts.append(f"({idx_str}) {label}")
+	return escape_html(", ".join(parts))
+
+
+def _extract_profile_specs(
+	finish_name: str, spec: dict, result: dict, snapshot
+) -> list[tuple[str, str]]:
+	specs: list[tuple[str, str]] = []
+	if finish_name:
+		specs.append(("Profile Color", escape_html(finish_name)))
+	has_mesh = bool(spec.get("mesh") or spec.get("flymesh")) or _node_has_mesh(spec.get("root"))
+	specs.append(("Mesh Type", "SS Mesh" if has_mesh else "No"))
+
+	is_sliding = bool(spec.get("isSliding"))
+	seen: set[tuple[str, str]] = set()
+	for member in result.get("members", []):
+		role = member.get("role") or ""
+		code = member.get("profile") or ""
+		if not code or (role, code) in seen:
+			continue
+		seen.add((role, code))
+		role_label = "Sliding Sash" if role == "sash" and is_sliding else (
+			"Casement Sash" if role == "sash" else ROLE_LABELS.get(role, role.replace("_", " ").title())
+		)
+		prof = snapshot.profiles.get(code)
+		prof_label = f"{prof.name} ({code})" if prof and prof.name and prof.name != code else code
+		specs.append((escape_html(role_label), escape_html(prof_label)))
+	return specs
+
+
+def _extract_accessory_specs(
+	cells, finish_name: str, result: dict
+) -> list[tuple[str, str]]:
+	specs: list[tuple[str, str]] = []
+	locks = [
+		val
+		for cell in cells
+		if (val := cell.node.get("lock")) and str(val).strip().lower() not in ("none", "false", "0", "")
+	]
+	if locks:
+		lock_label = "Multipoint" if any("multi" in str(l).lower() for l in locks) else "Single-point"
+		specs.append(("Locking", lock_label))
+	has_sash = any(cell.node.get("type") in ("sash", "door", "sliding") for cell in cells)
+	if has_sash and finish_name:
+		specs.append(("Handle Color", escape_html(finish_name)))
+
+	bom_lines = [
+		line for line in result.get("bom", []) if "gasket" not in str(line.get("group") or "").lower()
+	]
+	grouped: dict[str, dict[str, list[str]]] = {}
+	for line in bom_lines:
+		name = (line.get("name") or "").strip()
+		if not name:
+			continue
+		upper = name.upper()
+		category = next(
+			(cat for cat, words in ACCESSORY_KEYWORDS if any(w in upper for w in words)),
+			None,
+		)
+		if not category:
+			continue
+		by_name = grouped.setdefault(category, {})
+		panel = (line.get("panel") or "").strip()
+		panels = by_name.setdefault(name, [])
+		if panel and panel not in panels:
+			panels.append(panel)
+
+	for category, _words in ACCESSORY_KEYWORDS:
+		by_name = grouped.get(category)
+		if not by_name:
+			continue
+		formatted = []
+		for name, panels in by_name.items():
+			if panels:
+				short_panels = [p.split("-")[-1] for p in panels]
+				formatted.append(f"({', '.join(short_panels)})-{name}")
+			else:
+				formatted.append(name)
+		specs.append((category, escape_html("; ".join(formatted))))
+	return specs
 
 
 def _row(design) -> dict:
@@ -272,19 +462,29 @@ def _row(design) -> dict:
 	sash_codes = dict.fromkeys(m["profile"] for m in result.get("members", []) if m["role"] == "sash")
 	frame_codes = dict.fromkeys(m["profile"] for m in result.get("members", []) if m["role"] == "frame")
 	finish = frappe.db.get_value("Profile Finish", design.finish, ("finish_name", "color"), as_dict=True)
-	cells, _bars = layout(spec) if spec else ([], [])
+	finish_name = finish.finish_name if finish else ""
+	try:
+		cells, _bars = layout(spec) if spec else ([], [])
+	except Exception:
+		cells, _bars = ([], [])
+	if not glass_codes and cells:
+		glass_codes = dict.fromkeys(c.node.get("glass") for c in cells if c.node.get("glass"))
+	glasses = [escape_html(snapshot.glasses[c].name if c in snapshot.glasses else c) for c in glass_codes]
 	return {
-		"ref": escape_html(design.design_ref),
+		"name_id": design.name,
+		"ref": escape_html(design.design_ref or ""),
 		"name": escape_html(design.design_name or _typology(cells)),
-		"qty": design.qty,
+		"qty": flt(design.qty or 0),
 		"width": spec.get("width"),
 		"height": spec.get("height"),
 		"series": escape_html(_series_title(design.series_version) or ""),
-		"finish": escape_html(finish.finish_name) if finish else "",
+		"finish": escape_html(finish_name),
 		"finish_color": _safe_color(finish.color if finish else None),
-		"glass": [escape_html(snapshot.glasses[c].name if c in snapshot.glasses else c) for c in glass_codes],
+		"glass": glasses,
+		"glass_spec": _format_glass_spec(cells, result.get("glass", []), snapshot) or ", ".join(glasses),
 		"floor": escape_html(design.floor or ""),
 		"location": escape_html(design.location or ""),
+		"location_label": _format_floor_location(design.floor, design.location),
 		"area_m2": flt(design.area_m2),
 		"area_sqft": flt(design.area_sqft),
 		"rate_per_sqft": flt(design.rate_per_sqft),
@@ -293,6 +493,9 @@ def _row(design) -> dict:
 		"weight": flt(design.window_kg),
 		"sash_profile": _profile_names(snapshot, sash_codes),
 		"frame_profile": _profile_names(snapshot, frame_codes),
+		"profile_specs": _extract_profile_specs(finish_name, spec, result, snapshot),
+		"accessory_specs": _extract_accessory_specs(cells, finish_name, result),
+		"remarks": escape_html((spec.get("note") or "").strip()),
 		"handle": _first_matching(bom_names, "HANDLE"),
 		"friction_stay": _first_matching(bom_names, "FRICTION"),
 		"svg": design.design_svg or "",

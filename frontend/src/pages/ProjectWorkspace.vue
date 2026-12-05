@@ -1,5 +1,5 @@
 <template>
-	<div class="p-6">
+	<div class="flex min-h-full flex-col p-6">
 		<header data-testid="project-header" class="mb-4">
 			<nav aria-label="Breadcrumb" class="mb-1 text-sm text-ink-gray-5">
 				<router-link
@@ -11,24 +11,52 @@
 				<span aria-hidden="true"> / </span>
 				<span>{{ project }}</span>
 			</nav>
-			<div class="flex flex-wrap items-center gap-2.5">
-				<h1 class="text-xl font-semibold">{{ info?.project_title || project }}</h1>
-				<Badge :theme="badge.theme" :label="badge.label" data-testid="quote-badge" />
+			<div class="flex min-h-8 flex-wrap items-center gap-2.5">
+				<h1 class="text-xl font-semibold leading-7">
+					<template v-if="projectLoaded">{{ info?.project_title || project }}</template>
+					<template v-else>
+						<span
+							data-testid="project-title-skeleton"
+							class="inline-block h-6 w-44 animate-pulse rounded bg-gray-100 align-middle"
+							aria-hidden="true"
+						/>
+						<span class="sr-only">{{ project }}</span>
+					</template>
+				</h1>
 				<Badge
+					v-if="quoteLoaded || quoteError"
+					:theme="badge.theme"
+					:label="badge.label"
+					data-testid="quote-badge"
+				/>
+				<span
+					v-else
+					data-testid="quote-badge-skeleton"
+					class="inline-block h-5 w-20 animate-pulse rounded-full bg-gray-100"
+					aria-hidden="true"
+				/>
+				<Badge
+					v-if="projectLoaded"
 					:theme="partnerBadgeTheme"
 					variant="subtle"
 					:label="partnerBadgeLabel"
 					data-testid="partner-type-badge"
 				/>
+				<span
+					v-else
+					data-testid="partner-badge-skeleton"
+					class="inline-block h-5 w-40 animate-pulse rounded-full bg-gray-100"
+					aria-hidden="true"
+				/>
 				<Badge
-					v-if="isDealer && isSharedWithHilux"
+					v-if="projectLoaded && isDealer && isSharedWithHilux"
 					theme="green"
 					variant="subtle"
 					:label="manufacturingStatus"
 					data-testid="share-status-badge"
 				/>
 				<Badge
-					v-if="isDesignLocked"
+					v-if="projectLoaded && isDesignLocked"
 					theme="amber"
 					variant="outline"
 					label="Designs Locked"
@@ -37,10 +65,28 @@
 				<span v-if="quote?.quotation" class="text-sm text-ink-gray-5">{{
 					quote.quotation
 				}}</span>
+				<Button
+					v-if="projectLoaded && info"
+					size="sm"
+					variant="subtle"
+					icon-left="lucide-pencil"
+					label="Edit"
+					data-testid="edit-project-btn"
+					@click="showEditProject = true"
+				/>
 
-				<div class="ml-auto flex flex-wrap items-center gap-2">
+				<div class="ml-auto flex min-h-8 flex-wrap items-center gap-2">
 					<Button
-						v-if="isDealer && (!isSharedWithHilux || !isDesignLocked)"
+						v-if="projectLoaded && info"
+						size="sm"
+						variant="outline"
+						icon-left="lucide-sliders-horizontal"
+						label="Project defaults"
+						data-testid="project-defaults-btn"
+						@click="showProjectDefaults = true"
+					/>
+					<Button
+						v-if="projectLoaded && isDealer && (!isSharedWithHilux || !isDesignLocked)"
 						size="sm"
 						variant="solid"
 						icon-left="lucide-share-2"
@@ -52,7 +98,7 @@
 						@click="openShareDialog"
 					/>
 					<Button
-						v-if="isDealer && isSharedWithHilux && isDesignLocked"
+						v-if="projectLoaded && isDealer && isSharedWithHilux && isDesignLocked"
 						size="sm"
 						variant="subtle"
 						icon-left="lucide-unlock"
@@ -62,7 +108,12 @@
 						@click="handleUnlockDesigns"
 					/>
 					<Dropdown
-						v-if="isDealer && isSharedWithHilux && flowState?.is_hilux_staff"
+						v-if="
+							projectLoaded &&
+							isDealer &&
+							isSharedWithHilux &&
+							flowState?.is_hilux_staff
+						"
 						:options="manufacturingStatusOptions"
 					>
 						<Button
@@ -83,7 +134,9 @@
 					class="rounded-xl border border-gray-200 bg-white px-4 py-3 sm:min-w-32 sm:flex-1"
 				>
 					<dt class="text-[12px] font-medium text-gray-500">{{ k.label }}</dt>
-					<dd class="mt-0.5 text-lg font-semibold tracking-tight text-gray-900">
+					<dd
+						class="mt-0.5 truncate text-lg font-semibold tracking-tight text-gray-900 tabular-nums"
+					>
 						{{ k.value }}
 					</dd>
 				</div>
@@ -101,7 +154,7 @@
 				:key="t.id"
 				type="button"
 				role="tab"
-				class="min-h-9 shrink-0 whitespace-nowrap border-b-2 px-3 text-sm"
+				class="min-h-9 shrink-0 whitespace-nowrap border-b-2 px-3 text-sm tabular-nums"
 				:class="tabClass(t)"
 				:aria-selected="activeTab === t.id"
 				:aria-disabled="t.disabled ? 'true' : undefined"
@@ -114,7 +167,7 @@
 		</div>
 		<span id="tab-soon-hint" class="sr-only">Coming soon</span>
 
-		<div role="tabpanel" :aria-labelledby="`tab-${activeTab}`">
+		<div role="tabpanel" :aria-labelledby="`tab-${activeTab}`" class="flex flex-1 flex-col">
 			<QuotePanel
 				v-if="activeTab === 'quote'"
 				:project="project"
@@ -150,30 +203,149 @@
 				:quotation="quote?.quotation || info?.quotation"
 			/>
 
-			<template v-if="activeTab === 'designs'">
-				<div class="mb-4 flex flex-wrap items-center gap-4">
-					<FormControl
-						v-model="search"
-						class="ml-auto w-56"
-						type="text"
-						placeholder="Search designs"
-						aria-label="Search designs"
-					/>
-					<Dropdown :options="templateOptions">
-						<Button
-							class="min-h-9"
-							variant="solid"
-							data-testid="new-design"
-							:disabled="!info?.default_series_version"
-							>New design</Button
+			<div
+				v-if="activeTab === 'designs'"
+				data-testid="designs-container"
+				class="flex flex-1 flex-col"
+			>
+				<div class="mb-4 flex flex-wrap items-center justify-end gap-2.5">
+					<div class="w-full sm:w-60 sm:shrink-0">
+						<FormControl
+							v-model="search"
+							type="search"
+							size="md"
+							:disabled="!designs.length && !search"
+							placeholder="Search designs"
+							aria-label="Search designs"
 						>
-					</Dropdown>
+							<template #prefix>
+								<span
+									class="lucide-search size-4 text-ink-gray-4"
+									aria-hidden="true"
+								/>
+							</template>
+						</FormControl>
+					</div>
+					<Tooltip
+						:text="
+							isDesignLocked
+								? 'Unlock designs before reordering'
+								: designs.length < 2
+								? 'Add at least two designs to change order'
+								: ''
+						"
+					>
+						<span class="inline-flex shrink-0" tabindex="0">
+							<Button
+								size="md"
+								variant="outline"
+								icon-left="lucide-arrow-up-down"
+								class="shrink-0 whitespace-nowrap"
+								data-testid="design-orders-btn"
+								:disabled="designs.length < 2 || isDesignLocked"
+								@click="openDesignOrdersDialog"
+								>Design orders</Button
+							>
+						</span>
+					</Tooltip>
+					<Button
+						size="md"
+						:variant="activeFilterCount ? 'subtle' : 'outline'"
+						icon-left="lucide-sliders-horizontal"
+						class="shrink-0 whitespace-nowrap"
+						data-testid="design-filter-btn"
+						:disabled="!designs.length && !activeFilterCount"
+						@click="openFilterDialog"
+					>
+						<span>Filter</span>
+						<Badge
+							v-if="activeFilterCount"
+							data-testid="design-filter-count"
+							size="sm"
+							theme="blue"
+							:label="String(activeFilterCount)"
+						/>
+					</Button>
+					<Button
+						size="md"
+						variant="solid"
+						icon-left="lucide-plus"
+						class="shrink-0 whitespace-nowrap"
+						data-testid="new-design"
+						@click="newDesign('blank')"
+						>New design</Button
+					>
 				</div>
 
-				<p v-if="designsLoading" class="text-sm text-ink-gray-5">Loading designs…</p>
-				<p v-else-if="!designs.length" class="text-sm text-ink-gray-5">No designs yet.</p>
-				<p v-else-if="!shown.length" class="text-sm text-ink-gray-5">No designs match.</p>
-				<div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+				<div
+					v-if="activeFilterChips.length"
+					data-testid="active-filter-chips"
+					class="mb-3 flex flex-wrap items-center gap-1.5"
+				>
+					<span class="mr-1 text-[11.5px] font-medium text-ink-gray-5">Filtered by:</span>
+					<button
+						v-for="chip in activeFilterChips"
+						:key="chip.key"
+						type="button"
+						:aria-label="`Remove ${chip.label} filter`"
+						class="inline-flex items-center gap-1 rounded-full border border-outline-gray-2 bg-surface-gray-1 px-2.5 py-0.5 text-[12px] text-ink-gray-8 hover:bg-surface-gray-2"
+						@click="clearSingleFilter(chip.key)"
+					>
+						<span class="text-ink-gray-5">{{ chip.label }}:</span>
+						<span class="font-medium">{{ chip.display }}</span>
+						<span class="lucide-x size-3 text-ink-gray-5" aria-hidden="true" />
+					</button>
+					<Button size="sm" variant="ghost" @click="clearAllFilters">Clear all</Button>
+				</div>
+
+				<div
+					v-if="designsLoading"
+					class="flex min-h-[320px] flex-1 items-center justify-center rounded-xl border border-gray-200/70 bg-gray-50/40 px-6 py-14 text-sm text-ink-gray-5"
+				>
+					Loading designs…
+				</div>
+				<div
+					v-else-if="designsError"
+					data-testid="designs-error-state"
+					class="flex min-h-[280px] flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-red-200 bg-red-50/40 px-6 py-12 text-center"
+				>
+					<p class="text-sm font-medium text-red-700">Could not load designs.</p>
+					<Button size="sm" variant="outline" @click="designList.reload()">Retry</Button>
+				</div>
+				<div
+					v-else-if="!designs.length"
+					data-testid="designs-empty-state"
+					class="flex min-h-[320px] flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-gray-200 bg-gray-50/40 px-6 py-14 text-center"
+				>
+					<div
+						class="mb-3 flex size-10 items-center justify-center rounded-full bg-white text-ink-gray-5 shadow-xs ring-1 ring-gray-200"
+					>
+						<span class="lucide-panels-top-left size-5" aria-hidden="true" />
+					</div>
+					<p class="text-sm font-medium text-ink-gray-8">No designs yet.</p>
+					<p class="mt-1 text-xs text-ink-gray-5">
+						Create a new window or door elevation design to get started.
+					</p>
+				</div>
+				<div
+					v-else-if="!shown.length"
+					data-testid="designs-no-match"
+					class="flex min-h-[240px] flex-1 flex-col items-center justify-center gap-2 text-center text-sm text-ink-gray-5"
+				>
+					<p>No designs match.</p>
+					<Button size="sm" variant="subtle" @click="resetSearchAndFilters">{{
+						search.trim() && activeFilterCount
+							? "Clear search & filters"
+							: activeFilterCount
+							? "Clear filters"
+							: "Clear search"
+					}}</Button>
+				</div>
+				<div
+					v-else
+					data-testid="designs-grid"
+					class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4"
+				>
 					<article
 						v-for="d in shown"
 						:key="d.name"
@@ -298,12 +470,12 @@
 									:disabled="duplicating"
 									@click="duplicate(d.name)"
 								/>
-								<Tooltip text="Cutting Sheet PDF">
+								<Tooltip text="Cut Optimization PDF">
 									<Button
 										size="sm"
 										variant="subtle"
 										icon="lucide-file-text"
-										aria-label="Cutting sheet PDF"
+										aria-label="Cut optimization PDF"
 										data-testid="card-cutting-sheet"
 										:href="
 											printPdfUrl(
@@ -328,7 +500,7 @@
 						</div>
 					</article>
 				</div>
-			</template>
+			</div>
 		</div>
 
 		<Dialog
@@ -378,8 +550,8 @@
 							specs)
 						</li>
 						<li>
-							Elevation Report, Cutting Sheet, Assembly Summary &amp; Assembly Detail
-							PDFs
+							Elevation Report, Cut Optimization, Assembly Summary &amp; Assembly
+							Detail PDFs
 						</li>
 						<li>Consolidated BOM Material Takeoff for procurement &amp; production</li>
 					</ul>
@@ -399,46 +571,78 @@
 				<p v-if="shareError" class="text-xs font-medium text-red-600">{{ shareError }}</p>
 			</div>
 			<template #actions>
-				<Button variant="subtle" label="Cancel" @click="showShareDialog = false" />
-				<Button
-					class="ml-2"
-					variant="solid"
-					label="Share with Hilux"
-					data-testid="confirm-share-with-hilux"
-					:loading="sharing"
-					:disabled="erroredDesigns.length > 0"
-					@click="confirmShareWithHilux"
-				/>
+				<div class="flex w-full items-center justify-end gap-2">
+					<Button variant="subtle" label="Cancel" @click="showShareDialog = false" />
+					<Button
+						variant="solid"
+						label="Share with Hilux"
+						data-testid="confirm-share-with-hilux"
+						:loading="sharing"
+						:disabled="erroredDesigns.length > 0"
+						@click="confirmShareWithHilux"
+					/>
+				</div>
 			</template>
 		</Dialog>
 
 		<Dialog
 			v-model="showDeleteDialog"
-			title="Delete design"
-			:options="{ title: 'Delete design' }"
+			title="Delete Design"
+			icon="lucide-trash-2"
+			theme="red"
+			size="md"
 		>
 			<div class="space-y-3">
-				<p class="text-sm text-ink-gray-7">
+				<p class="text-sm leading-relaxed text-ink-gray-7">
 					Are you sure you want to delete
-					<strong class="text-ink-gray-9">{{
+					<strong class="font-semibold text-ink-gray-9">{{
 						designToDelete?.design_ref || designToDelete?.name
 					}}</strong
 					>? This design will be permanently removed from this project.
 				</p>
 			</div>
 			<template #actions>
-				<Button variant="subtle" label="Cancel" @click="showDeleteDialog = false" />
-				<Button
-					class="ml-2"
-					variant="solid"
-					theme="red"
-					label="Delete"
-					data-testid="confirm-delete-design"
-					:loading="deleting"
-					@click="executeDelete"
-				/>
+				<div class="flex w-full items-center justify-end gap-2">
+					<Button variant="subtle" label="Cancel" @click="showDeleteDialog = false" />
+					<Button
+						variant="solid"
+						theme="red"
+						label="Delete"
+						data-testid="confirm-delete-design"
+						:loading="deleting"
+						@click="executeDelete"
+					/>
+				</div>
 			</template>
 		</Dialog>
+
+		<EditProjectDialog
+			v-if="showEditProject"
+			v-model="showEditProject"
+			:project="info ?? null"
+			@saved="onProjectEdited"
+		/>
+
+		<ProjectDefaultsDialog
+			v-if="showProjectDefaults"
+			v-model="showProjectDefaults"
+			:project="info ?? null"
+			@saved="onProjectEdited"
+		/>
+
+		<DesignOrderModal
+			v-model="showDesignOrderModal"
+			:project="project"
+			:designs="orderDesignItems"
+			@saved="onDesignOrderSaved"
+		/>
+
+		<DesignFilterDrawer
+			v-model="showDesignFilters"
+			:filters="designFilters"
+			:options="filterOptions"
+			@apply="applyDesignFilters"
+		/>
 	</div>
 </template>
 
@@ -459,20 +663,30 @@ import {
 	type QuoteStatus,
 } from "@/api";
 import BomTakeoffPanel from "@/components/BomTakeoffPanel.vue";
+import EditProjectDialog from "@/components/EditProjectDialog.vue";
 import QuotePanel from "@/components/QuotePanel.vue";
 import ProjectInstallPanel from "@/components/workspace/ProjectInstallPanel.vue";
 import ProjectOrderPanel from "@/components/workspace/ProjectOrderPanel.vue";
 import ProjectReportsPanel from "@/components/workspace/ProjectReportsPanel.vue";
+import ProjectDefaultsDialog from "@/components/workspace/ProjectDefaultsDialog.vue";
+import DesignOrderModal, {
+	type OrderDesignItem,
+} from "@/components/workspace/DesignOrderModal.vue";
+import DesignFilterDrawer, {
+	emptyDesignFilters,
+	type DesignFilterOptions,
+	type DesignFilters,
+} from "@/components/workspace/DesignFilterDrawer.vue";
 import type { Design, DesignNode } from "@/design/types";
 import { typology } from "@/design/typology";
 import { generateElevationSvg } from "@/design/elevationSvg";
-import { TEMPLATES } from "@/design/templates";
 import { formatMoney } from "@/money";
 import { printPdfUrl } from "@/print";
 
 interface DesignRow {
 	name: string;
 	design_ref: string;
+	design_order?: number | null;
 	qty: number;
 	series_version: string;
 	area_sqft: number;
@@ -493,9 +707,15 @@ interface ProjectInfo {
 	name: string;
 	project_title: string;
 	default_series_version: string;
+	default_finish?: string | null;
+	default_glass_supplier?: string | null;
+	default_glass_thickness?: number | null;
+	default_glass?: string | null;
+	crm_deal?: string | null;
 	customer?: string | null;
 	site_address?: string | null;
 	transport_charges?: number | null;
+	terms?: string | null;
 	quotation?: string | null;
 	fen_partner_type?: PartnerType | null;
 	fen_shared_with_hilux?: number | boolean;
@@ -516,9 +736,15 @@ const projectList = useList<ProjectInfo>({
 		"name",
 		"project_title",
 		"default_series_version",
+		"default_finish",
+		"default_glass_supplier",
+		"default_glass_thickness",
+		"default_glass",
+		"crm_deal",
 		"customer",
 		"site_address",
 		"transport_charges",
+		"terms",
 		"quotation",
 		"fen_partner_type",
 		"fen_shared_with_hilux",
@@ -536,6 +762,7 @@ const designList = useList<DesignRow>({
 	fields: [
 		"name",
 		"design_ref",
+		"design_order",
 		"qty",
 		"series_version",
 		"area_sqft",
@@ -552,8 +779,8 @@ const designList = useList<DesignRow>({
 		"line_total",
 		"pricing_json",
 	],
-	filters: { project: props.project },
-	orderBy: "design_ref asc",
+	filters: { project: props.project, superseded_by: ["is", "not set"] },
+	orderBy: "design_order asc, design_ref asc",
 	limit: 200,
 });
 
@@ -571,7 +798,14 @@ const finishList = useList<{ name: string; finish_name?: string; color?: string 
 
 const quote = ref<QuoteStatus | null>(null);
 const quoteError = ref(false);
+const quoteLoaded = ref(false);
 const flowState = ref<ProjectFlowState | null>(null);
+const showEditProject = ref(false);
+function onProjectEdited() {
+	projectList.reload();
+	loadQuote();
+	void loadFlow();
+}
 async function loadQuote() {
 	try {
 		quote.value = await quoteStatus(props.project);
@@ -579,6 +813,8 @@ async function loadQuote() {
 	} catch {
 		quote.value = null;
 		quoteError.value = true;
+	} finally {
+		quoteLoaded.value = true;
 	}
 }
 async function loadFlow() {
@@ -612,7 +848,11 @@ const badge = computed<{ label: string; theme: "gray" | "blue" | "amber" | "red"
 	if (q.docstatus === 0) return { label: "Draft quote", theme: "amber" };
 	return { label: q.status || "—", theme: "blue" };
 });
-const designsLoading = computed(() => designList.data == null);
+const projectLoaded = computed(
+	() => projectList.data != null || Boolean(projectList.list?.error)
+);
+const designsError = computed(() => designList.list?.error);
+const designsLoading = computed(() => designList.data == null && !designsError.value);
 const kpis = computed(() =>
 	[
 		{ id: "windows", label: "Windows", value: String(totals.value.windows) },
@@ -733,7 +973,11 @@ const manufacturingStatusOptions = computed(() =>
 );
 
 const tabs = computed(() => [
-	{ id: "designs", label: `Designs · ${designs.value.length}`, disabled: false },
+	{
+		id: "designs",
+		label: designsLoading.value ? "Designs · —" : `Designs · ${designs.value.length}`,
+		disabled: false,
+	},
 	{
 		id: "quote",
 		label: isFabricationPartner.value ? "Material Quote" : "Quote",
@@ -773,10 +1017,10 @@ function parseDesignDoc(d: DesignRow): Design | null {
 	}
 }
 function parseTree(d: DesignRow): DesignNode | null {
-	return parseDesignDoc(d)?.root ?? null;
+	return parsedDocOf(d)?.root ?? null;
 }
 function dimensionsOf(d: DesignRow): string {
-	const doc = parseDesignDoc(d);
+	const doc = parsedDocOf(d);
 	return doc?.width && doc?.height ? `${doc.width} × ${doc.height} mm` : "";
 }
 function leafGlass(node: DesignNode): string[] {
@@ -807,16 +1051,198 @@ function finishColor(code?: string | null): string {
 }
 
 const info = computed(() => projectList.data?.[0]);
-const designs = computed(() => designList.data ?? []);
+const designs = computed(() => {
+	const raw = designList.data ?? [];
+	return [...raw].sort((a, b) => {
+		const oa = Number(a.design_order || 0) || Number.MAX_SAFE_INTEGER;
+		const ob = Number(b.design_order || 0) || Number.MAX_SAFE_INTEGER;
+		if (oa !== ob) return oa - ob;
+		return (a.design_ref || "").localeCompare(b.design_ref || "", undefined, {
+			numeric: true,
+			sensitivity: "base",
+		});
+	});
+});
 const search = ref("");
+const showDesignOrderModal = ref(false);
+const showDesignFilters = ref(false);
+const showProjectDefaults = ref(false);
+const designFilters = ref<DesignFilters>(emptyDesignFilters());
+
+function openDesignOrdersDialog() {
+	showDesignFilters.value = false;
+	showDesignOrderModal.value = true;
+}
+
+function openFilterDialog() {
+	showDesignOrderModal.value = false;
+	showDesignFilters.value = true;
+}
+
+const parsedDocsByName = computed(() => {
+	const map = new Map<string, Design | null>();
+	for (const d of designs.value) {
+		try {
+			map.set(
+				d.name,
+				typeof d.design_json === "string"
+					? JSON.parse(d.design_json || "null")
+					: d.design_json ?? null
+			);
+		} catch {
+			map.set(d.name, null);
+		}
+	}
+	return map;
+});
+
+function parsedDocOf(d: DesignRow): Design | null {
+	return parsedDocsByName.value.get(d.name) ?? null;
+}
+
+function hasSlidingLeaf(node: DesignNode | undefined): boolean {
+	if (!node) return false;
+	if (node.type === "split") return node.children.some(hasSlidingLeaf);
+	return node.type === "sash" && Boolean(node.isSliding);
+}
+
+function systemTypeOf(d: DesignRow): "Sliding" | "Casement" {
+	const doc = parsedDocOf(d);
+	return doc?.isSliding || hasSlidingLeaf(doc?.root) ? "Sliding" : "Casement";
+}
+
+function glassCodesOf(d: DesignRow): string[] {
+	const root = parsedDocOf(d)?.root;
+	return root ? [...new Set(leafGlass(root).filter(Boolean))] : [];
+}
+
+function designStatusOf(d: DesignRow): "error" | "warn" | "ok" {
+	if (Number(d.error_count) > 0) return "error";
+	if (Number(d.warning_count) > 0) return "warn";
+	return "ok";
+}
+
+function naturalSort(values: Iterable<string>): string[] {
+	return [...values].sort((a, b) =>
+		a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" })
+	);
+}
+
+const filterOptions = computed<DesignFilterOptions>(() => {
+	const systemTypes = new Set<string>();
+	const seriesVersions = new Set<string>();
+	const designTypes = new Set<string>();
+	const finishCodes = new Set<string>();
+	const glassCodes = new Set<string>();
+	const floors = new Set<string>();
+
+	for (const d of designs.value) {
+		systemTypes.add(systemTypeOf(d));
+		if (d.series_version) seriesVersions.add(d.series_version);
+		const t = typologyOf(d);
+		if (t && t !== "—") designTypes.add(t);
+		if (d.finish) finishCodes.add(d.finish);
+		for (const g of glassCodesOf(d)) glassCodes.add(g);
+		if (d.floor) floors.add(d.floor);
+	}
+
+	return {
+		systemTypes: naturalSort(systemTypes).map((v) => ({ label: v, value: v })),
+		seriesVersions: naturalSort(seriesVersions).map((v) => ({ label: v, value: v })),
+		designTypes: naturalSort(designTypes).map((v) => ({ label: v, value: v })),
+		finishes: [...finishCodes]
+			.map((code) => ({ label: finishName(code), value: code }))
+			.sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: "base" })),
+		glasses: [...glassCodes]
+			.map((code) => ({ label: glassName(code), value: code }))
+			.sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: "base" })),
+		floors: naturalSort(floors).map((v) => ({ label: v, value: v })),
+	};
+});
+
+const FILTER_LABELS: Record<keyof DesignFilters, string> = {
+	systemType: "System type",
+	seriesVersion: "Series",
+	designType: "Design type",
+	finish: "Surface finish",
+	glass: "Glass",
+	floor: "Floor",
+	status: "Status",
+};
+
+const activeFilterChips = computed(() => {
+	const f = designFilters.value;
+	const chips: { key: keyof DesignFilters; label: string; display: string }[] = [];
+	(Object.keys(FILTER_LABELS) as (keyof DesignFilters)[]).forEach((key) => {
+		const val = f[key];
+		if (!val) return;
+		let display = val;
+		if (key === "finish") display = finishName(val);
+		else if (key === "glass") display = glassName(val);
+		else if (key === "status") {
+			display = val === "ok" ? "OK" : val === "warn" ? "Has Warnings" : "Has Errors";
+		}
+		chips.push({ key, label: FILTER_LABELS[key], display });
+	});
+	return chips;
+});
+const activeFilterCount = computed(() => activeFilterChips.value.length);
+
+function applyDesignFilters(next: DesignFilters) {
+	designFilters.value = { ...next };
+}
+
+function clearSingleFilter(key: keyof DesignFilters) {
+	designFilters.value = { ...designFilters.value, [key]: "" };
+}
+
+function clearAllFilters() {
+	designFilters.value = emptyDesignFilters();
+}
+
+function resetSearchAndFilters() {
+	search.value = "";
+	clearAllFilters();
+}
+
+const orderDesignItems = computed<OrderDesignItem[]>(() =>
+	designs.value.map((d) => ({
+		name: d.name,
+		design_ref: d.design_ref,
+		design_name: d.design_name,
+		location: d.location,
+		typology: typologyOf(d),
+		qty: d.qty,
+		design_order: d.design_order ?? 0,
+	}))
+);
+
+function onDesignOrderSaved() {
+	designList.reload();
+	loadQuote();
+}
+
 const shown = computed(() => {
 	const q = search.value.trim().toLowerCase();
-	if (!q) return designs.value;
-	return designs.value.filter((d) =>
-		[d.design_ref, d.design_name, d.floor, d.location].some((v) =>
-			(v ?? "").toLowerCase().includes(q)
-		)
-	);
+	const f = designFilters.value;
+	return designs.value.filter((d) => {
+		if (
+			q &&
+			![d.design_ref, d.design_name, d.floor, d.location].some((v) =>
+				(v ?? "").toLowerCase().includes(q)
+			)
+		) {
+			return false;
+		}
+		if (f.systemType && systemTypeOf(d) !== f.systemType) return false;
+		if (f.seriesVersion && d.series_version !== f.seriesVersion) return false;
+		if (f.designType && typologyOf(d) !== f.designType) return false;
+		if (f.finish && d.finish !== f.finish) return false;
+		if (f.glass && !glassCodesOf(d).includes(f.glass)) return false;
+		if (f.floor && (d.floor ?? "") !== f.floor) return false;
+		if (f.status && designStatusOf(d) !== f.status) return false;
+		return true;
+	});
 });
 const totals = computed(() => {
 	let windows = 0,
@@ -856,7 +1282,7 @@ function thumb(svg: string) {
 
 function thumbSrc(d: DesignRow): string {
 	if (d.design_svg) return thumb(d.design_svg);
-	const doc = parseDesignDoc(d);
+	const doc = parsedDocOf(d);
 	if (doc && doc.width && doc.height && doc.root) {
 		const svg = generateElevationSvg(doc, finishColor(d.finish));
 		return svg ? thumb(svg) : "";
@@ -864,17 +1290,12 @@ function thumbSrc(d: DesignRow): string {
 	return "";
 }
 
-// Only show the generic (non-series-specific) templates in the workspace new-design menu.
-// CS400 templates are accessed from the Designer sidebar after choosing a series.
-const templateOptions = TEMPLATES.filter((t) => !t.series).map((t) => ({
-	label: t.label,
-	onClick: () => newDesign(t.id),
-}));
-
-function newDesign(template: string) {
+function newDesign(template = "blank") {
 	router.push({
 		path: `/projects/${props.project}/designs/new`,
-		query: { series_version: info.value?.default_series_version, template },
+		query: info.value?.default_series_version
+			? { series_version: info.value.default_series_version, template }
+			: { template },
 	});
 }
 

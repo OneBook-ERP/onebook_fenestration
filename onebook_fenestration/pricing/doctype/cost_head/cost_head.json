@@ -52,6 +52,26 @@
    "label": "Include in Total",
    "default": "1",
    "description": "Untick for an informational subtotal that is shown but not added to the unit price."
+  },
+  {
+   "fieldname": "user_rights",
+   "fieldtype": "Small Text",
+   "label": "User Rights",
+   "description": "Comma-separated roles permitted for this cost head; blank allows all."
+  },
+  {
+   "fieldname": "visibility",
+   "fieldtype": "Select",
+   "label": "Visibility",
+   "options": "Do not show in Quote\nShow in Quote Summary\nShow as Line Item",
+   "default": "Do not show in Quote"
+  },
+  {
+   "fieldname": "affect_on_total",
+   "fieldtype": "Select",
+   "label": "Affect On Total Price",
+   "options": "Increase\nDecrease",
+   "default": "Increase"
   }
  ],
  "permissions": [],
@@ -74,6 +94,9 @@
   "formula",
   "base",
   "condition",
-  "include_in_total"
+  "include_in_total",
+  "user_rights",
+  "visibility",
+  "affect_on_total"
  ]
 }

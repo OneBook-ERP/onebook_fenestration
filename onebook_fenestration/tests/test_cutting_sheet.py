@@ -84,9 +84,49 @@ class TestCuttingSheet(unittest.TestCase):
 		self.assertNotIn("REST", scrap_svg)
 
 	def test_parse_angles(self):
-		self.assertEqual(_parse_angles([45, 45]), (45, 45))
-		self.assertEqual(_parse_angles([45, 135]), (45, 45))
+		self.assertEqual(_parse_angles([45, 45]), (45, 135))
+		self.assertEqual(_parse_angles([45, 135]), (45, 135))
+		self.assertEqual(_parse_angles([135, 45]), (45, 135))
 		self.assertEqual(_parse_angles("[90, 90]"), (90, 90))
-		self.assertEqual(_parse_angles("45 / 45"), (45, 45))
-		self.assertEqual(_parse_angles("45 / 135"), (45, 45))
+		self.assertEqual(_parse_angles("45 / 45"), (45, 135))
+		self.assertEqual(_parse_angles("45 / 135"), (45, 135))
 		self.assertEqual(_parse_angles(None), (90, 90))
+
+	def test_bar_diagram_draws_exact_45_degree_bevel_kerf_gap_and_trim(self):
+		cuts = [
+			CutSpec(1220.0, "000001", "W01", "F1", "B", "frame", 45, 135, "45° / 135°"),
+			CutSpec(1220.0, "000002", "W01", "F1", "T", "frame", 45, 135, "45° / 135°"),
+		]
+		svg = _decode_uri(_bar_diagram_svg_uri(5800.0, cuts, 3328.0, True, kerf_mm=6.0, bar_trim_mm=20.0))
+		# bar_h=22 -> exact 45°/135° bevel has top_x1 = x1 + 22.0 (7.5 + 22.0 = 29.5) and top_x2 = x2 - 22.0
+		self.assertIn('points="29.5,17.0 ', svg)
+		self.assertIn(">45°</text>", svg)
+		self.assertIn(">135°</text>", svg)
+		# Slight visible kerf gap uses thin dashed centerline instead of heavy #64748B block
+		self.assertIn('stroke="#CBD5E1" stroke-width="0.6"', svg)
+		self.assertNotIn('height="21.0" fill="#64748B"', svg)
+		# Both end-trim zones are drawn
+		self.assertEqual(svg.count('fill="#E2E8F0" stroke="#94A3B8"'), 2)
+
+	def test_bar_pattern_reconciles_with_20mm_end_trim(self):
+		specs = [
+			CutSpec(1152.0, f"{i:06d}", "W11", "F1", pos, "frame", 45, 45, "45° / 45°")
+			for i, pos in enumerate(["B", "T", "L", "R"], start=1)
+		]
+		spec_by_key = {s.key: s for s in specs}
+		result = optimize(
+			[Piece(s.length, s.key) for s in specs],
+			[4880, 5800],
+			kerf=6.0,
+			min_rest=500.0,
+			bar_trim_mm=20.0,
+		)
+		patterns = _group_bar_patterns(result.bars, spec_by_key, kerf_mm=6.0, bar_trim_mm=20.0)
+		pat = patterns[0]
+		self.assertEqual(pat["bar_length"], 4880.0)
+		self.assertEqual(pat["trim_mm"], 20.0)
+		self.assertEqual(pat["kerf_loss_mm"], 24.0)
+		self.assertEqual(
+			pat["net_cut_mm"] + pat["kerf_loss_mm"] + pat["trim_mm"] + pat["remainder_mm"],
+			pat["bar_length"],
+		)

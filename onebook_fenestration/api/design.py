@@ -425,6 +425,17 @@ def save_design(
 		except json.JSONDecodeError:
 			return {"ok": False, "message": _("Design JSON is not valid")}
 	doc = frappe.get_doc("Window Design", name) if name else frappe.new_doc("Window Design")
+	if not name and frappe.db.has_column("Window Design", "design_order"):
+		max_row = frappe.db.sql(
+			"""
+			SELECT COALESCE(MAX(design_order), 0)
+			FROM `tabWindow Design`
+			WHERE project = %s AND superseded_by IS NULL
+			""",
+			(project,),
+		)
+		max_order = int(max_row[0][0] or 0) if max_row else 0
+		doc.design_order = max_order + 1
 	doc.update(
 		{
 			"project": project,
@@ -545,6 +556,8 @@ def copy_design(name: str) -> str:
 		number += 1
 	doc = frappe.new_doc("Window Design")
 	doc.update({f: source.get(f) for f in COPY_FIELDS})
+	if frappe.db.has_column("Window Design", "design_order"):
+		doc.design_order = source.get("design_order") or 0
 	doc.update({"project": source.project, "design_ref": f"{source.design_ref}-R{number}"})
 	doc.insert()
 	# Not a locked input, so allowed on a quoted design: new quotations and assembly prints use the copy instead.

@@ -25,6 +25,11 @@ DEFAULT_PROFILE_SELLING_RATE = 360.0
 DEFAULT_HARDWARE_RATES = {
 	"H422A": (260.0, 360.0),
 	"H422B": (290.0, 400.0),
+	"G21": (22.0, 32.0),
+	"G22": (16.0, 24.0),
+	"G23": (18.0, 28.0),
+	"G24": (20.0, 30.0),
+	"G25": (22.0, 34.0),
 }
 PAYMENT_TERMS = (
 	("Net 7", 100.0, "Day(s) after invoice date", 7),
@@ -202,7 +207,12 @@ def ensure_procurement_settings() -> None:
 
 
 def ensure_item_classifications() -> None:
-	"""Tag linked profile and glass ERP Items with fen_item_kind and Fenestration Item Group."""
+	"""Tag linked profile, glass, and hardware/gasket ERP Items with fen_item_kind and Fenestration Item Group."""
+	from onebook_fenestration.series_studio.importer import ITEM_GROUP, ensure_gasket_items
+
+	if frappe.db.exists("Item Group", ITEM_GROUP):
+		ensure_gasket_items()
+
 	fen_group = "Fenestration" if frappe.db.exists("Item Group", "Fenestration") else None
 	has_kind = frappe.get_meta("Item").has_field("fen_item_kind")
 
@@ -213,6 +223,12 @@ def ensure_item_classifications() -> None:
 		(code, "Glass")
 		for code in frappe.get_all("Fenestration Glass", filters={"item": ("is", "set")}, pluck="item")
 	]
+	if frappe.db.exists("DocType", "Fenestration Hardware"):
+		for hw in frappe.get_all(
+			"Fenestration Hardware", filters={"item": ("is", "set")}, fields=["item", "category"]
+		):
+			kind = "Gasket" if hw.category in ("Gasket", "Seal / Weatherstrip") else "Hardware"
+			pairs.append((hw.item, kind))
 	seen: set[str] = set()
 	for item_code, kind in pairs:
 		if not item_code or item_code in seen or not frappe.db.exists("Item", item_code):
@@ -395,6 +411,7 @@ def ensure_company_address(company: str | None = None) -> None:
 
 def ensure_glass_and_profile_prices() -> None:
 	"""Ensure Fenestration Glass, Profile, and Hardware/Gasket items have Standard Buying/Selling prices."""
+	ensure_item_classifications()
 	cost_list = (
 		frappe.db.get_single_value("Fenestration Settings", "cost_price_list")
 		if frappe.db.exists("DocType", "Fenestration Settings")
@@ -440,14 +457,28 @@ def ensure_glass_and_profile_prices() -> None:
 			buy_rate, sell_rate = DEFAULT_HARDWARE_RATES.get(item_code, (100.0, 140.0))
 			_ensure_item_price(item_code, plist, buy_rate if is_buying else sell_rate)
 
-	# Re-price any existing Window Design that previously had missing-price warnings.
-	for d_name in frappe.get_all("Window Design", filters={"pricing_warning_count": (">", 0)}, pluck="name"):
+	# Re-price any existing active Window Design that previously had missing-price warnings.
+	from onebook_fenestration.fenestration.doctype.window_design.window_design import locking_document
+
+	for d_row in frappe.get_all(
+		"Window Design",
+		filters={"pricing_warning_count": (">", 0), "superseded_by": ("is", "not set")},
+		fields=["name", "project"],
+	):
+		if (
+			d_row.project
+			and frappe.db.has_column("Fenestration Project", "fen_design_locked")
+			and frappe.db.get_value("Fenestration Project", d_row.project, "fen_design_locked")
+		):
+			continue
+		if locking_document(d_row.name):
+			continue
 		try:
-			frappe.get_doc("Window Design", d_name).reprice()
+			frappe.get_doc("Window Design", d_row.name).reprice()
 		except Exception:
 			frappe.clear_messages()
 			frappe.log_error(
-				title=f"Procurement setup reprice skipped for {d_name}", message=frappe.get_traceback()
+				title=f"Procurement setup reprice skipped for {d_row.name}", message=frappe.get_traceback()
 			)
 
 

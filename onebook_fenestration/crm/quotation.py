@@ -1,10 +1,10 @@
-"""CRM Deal quotation preview, direct ERPNext Quotation creation, and partner type sync."""
+"""CRM Deal <-> Fenestration Project linkage, Won deal customer sync, and project-backed deal quotations."""
 
-from urllib.parse import urlparse
+from urllib.parse import quote
 
 import frappe
 from frappe import _
-from frappe.utils import add_days, flt, get_url_to_form, nowdate
+from frappe.utils import flt
 
 VALID_PARTNER_TYPES = ("Dealer", "Fabrication Partner", "Own Client")
 PARTNER_TYPE_CUSTOMER_GROUPS = {
@@ -15,79 +15,158 @@ PARTNER_TYPE_CUSTOMER_GROUPS = {
 QUOTATION_LIST_FIELDS = [
 	"name",
 	"status",
+	"docstatus",
 	"grand_total",
 	"rounded_total",
 	"currency",
 	"transaction_date",
 	"valid_till",
-	"crm_deal",
+	"fen_project",
 	"party_name",
 	"customer_name",
-	"contact_display",
-	"contact_email",
-	"contact_mobile",
-	"territory",
 ]
 
 
-def _default_company(settings=None) -> str | None:
-	return (
-		(settings.erpnext_company if settings else None)
-		or frappe.defaults.get_user_default("Company")
-		or frappe.db.get_single_value("Global Defaults", "default_company")
-		or frappe.db.get_value("Company", {}, "name")
-	)
-
-
-def _existing_default_quotation_item() -> str:
-	"""Return an existing fallback ERPNext Item without mutating DB (safe for read-only previews)."""
-	for candidate in ("FEN-WINDOW", "CRM-DEAL-QUOTATION"):
-		if frappe.db.exists("Item", candidate):
-			return candidate
-	return ""
-
-
-def _get_or_create_deal_quotation_item() -> str:
-	"""Return a non-stock Item for deal-level quotations when Deal products aren't linked to ERPNext Items."""
-	for candidate in ("CRM-DEAL-QUOTATION", "FEN-WINDOW"):
-		if frappe.db.exists("Item", candidate):
-			return candidate
-
-	item_group = (
-		"Services"
-		if frappe.db.exists("Item Group", "Services")
-		else frappe.db.get_value("Item Group", {"is_group": 0}, "name") or "All Item Groups"
-	)
-	stock_uom = "Nos" if frappe.db.exists("UOM", "Nos") else frappe.db.get_value("UOM", {}, "name") or "Nos"
-	item = frappe.get_doc(
-		{
-			"doctype": "Item",
-			"item_code": "CRM-DEAL-QUOTATION",
-			"item_name": "Fenestration Deal Quotation Item",
-			"item_group": item_group,
-			"stock_uom": stock_uom,
-			"is_stock_item": 0,
-			"is_sales_item": 1,
-		}
-	)
-	item.insert(ignore_permissions=True)
-	return item.name
-
-
 def _deal_display_name(deal) -> str:
-	return deal.get("organization") or deal.get("lead_name") or deal.name
+	if not deal:
+		return ""
+	return deal.get("organization") or deal.get("lead_name") or deal.get("name") or ""
 
 
-def resolve_partner_type(deal, customer: str | None = None, override: str | None = None) -> str:
+def get_deal_display_details(crm_deal: str | None) -> dict:
+	"""Return CRM Deal display fields (`organization`, `lead_name`, `deal_display_name`) cleanly."""
+	if (
+		not crm_deal
+		or not isinstance(crm_deal, str)
+		or not frappe.db.exists("DocType", "CRM Deal")
+		or not frappe.db.exists("CRM Deal", crm_deal)
+	):
+		return {}
+	deal = frappe.db.get_value(
+		"CRM Deal", crm_deal, ["name", "organization", "lead_name"], as_dict=True
+	)
+	if not deal:
+		return {}
+	org = (deal.get("organization") or "").strip()
+	lead_name = (deal.get("lead_name") or "").strip()
+	return {
+		"crm_deal": deal.name,
+		"deal_organization": org,
+		"deal_lead_name": lead_name,
+		"deal_display_name": org or lead_name or deal.name,
+	}
+
+
+def ensure_crm_deal_quotation_customer_name(doc, method=None) -> None:
+	"""Preserve Deal display name on Quotation.customer_name when CRM Deal lacks organization."""
+	if doc.get("quotation_to") != "CRM Deal" or not doc.get("party_name"):
+		return
+	if (doc.get("customer_name") or "").strip():
+		return
+	details = get_deal_display_details(doc.party_name)
+	label = details.get("deal_display_name") or doc.party_name
+	if label:
+		doc.customer_name = label
+
+
+def _has_customer_dynamic_link(parenttype: str, parent: str | None, customer: str) -> bool:
+	if not parent:
+		return False
+	return bool(
+		frappe.db.exists(
+			"Dynamic Link",
+			{
+				"parenttype": parenttype,
+				"parent": parent,
+				"link_doctype": "Customer",
+				"link_name": customer,
+			},
+		)
+	)
+
+
+def ensure_sales_order_customer(doc, src, throw: bool = True) -> bool:
+	"""Resolve or convert Customer from a CRM Deal Quotation onto a Sales Order before insert."""
+	if src.get("quotation_to") != "CRM Deal":
+		return True
+
+	customer = doc.get("customer")
+	if not customer:
+		crm_deal = src.get("crm_deal") or src.get("party_name")
+		if crm_deal and frappe.db.exists("DocType", "CRM Deal") and frappe.db.exists("CRM Deal", crm_deal):
+			customer = resolve_customer_for_deal(crm_deal)
+			if not customer:
+				try:
+					from crm.fcrm.doctype.erpnext_crm_settings.erpnext_crm_settings import (
+						check_customer_for_deal,
+					)
+
+					customer = check_customer_for_deal(crm_deal)
+				except Exception:
+					frappe.clear_messages()
+			if customer:
+				sync_projects_from_deal(crm_deal, customer=customer)
+		if not customer:
+			if throw:
+				frappe.throw(_("Link or convert a Customer on the Deal before creating a Sales Order."))
+			return False
+		doc.customer = customer
+		if doc.meta.has_field("customer_name"):
+			doc.customer_name = frappe.db.get_value("Customer", customer, "customer_name") or customer
+
+	# Drop Deal-sourced contact/address links that are not linked to the resolved Customer
+	# so Sales Order.validate_party_address_and_contact() never rejects them.
+	if doc.get("contact_person") and not _has_customer_dynamic_link("Contact", doc.get("contact_person"), customer):
+		for f in (
+			"contact_person",
+			"contact_display",
+			"contact_email",
+			"contact_mobile",
+			"contact_phone",
+			"contact_designation",
+			"contact_department",
+		):
+			if doc.meta.has_field(f):
+				doc.set(f, None)
+
+	if not doc.get("customer_address") or not _has_customer_dynamic_link(
+		"Address", doc.get("customer_address"), customer
+	):
+		doc.customer_address = None
+		doc.address_display = None
+
+	if doc.get("shipping_address_name") and not _has_customer_dynamic_link(
+		"Address", doc.get("shipping_address_name"), customer
+	):
+		doc.shipping_address_name = None
+		doc.shipping_address = None
+
+	doc.run_method("set_missing_values")
+	doc.run_method("calculate_taxes_and_totals")
+	return True
+
+
+def resolve_partner_type(
+	deal, customer: str | None = None, override: str | None = None, fallback: str = "Dealer"
+) -> str:
 	if override in VALID_PARTNER_TYPES:
 		return override
 	if deal and deal.get("fen_partner_type") in VALID_PARTNER_TYPES:
 		return deal.get("fen_partner_type")
+	if deal and deal.get("name") and frappe.db.has_column("Fenestration Project", "crm_deal"):
+		proj_type = frappe.db.get_value(
+			"Fenestration Project",
+			{"crm_deal": deal.get("name")},
+			"fen_partner_type",
+			order_by="modified desc",
+		)
+		if proj_type in VALID_PARTNER_TYPES:
+			return proj_type
 	if customer and frappe.db.has_column("Customer", "fen_partner_type"):
 		val = frappe.db.get_value("Customer", customer, "fen_partner_type")
 		if val in VALID_PARTNER_TYPES:
 			return val
-	return "Dealer"
+	return fallback if fallback in VALID_PARTNER_TYPES else "Dealer"
 
 
 def sync_customer_partner_type(customer: str | None, partner_type: str) -> None:
@@ -103,11 +182,117 @@ def sync_customer_partner_type(customer: str | None, partner_type: str) -> None:
 		frappe.db.set_value("Customer", customer, updates, update_modified=False)
 
 
-def _is_confirmed_deal(deal) -> bool:
-	if not deal.get("status") or not frappe.db.exists("DocType", "CRM Deal Status"):
+def is_confirmed_deal(deal) -> bool:
+	if not deal or not deal.get("status") or not frappe.db.exists("DocType", "CRM Deal Status"):
 		return False
 	status_type = frappe.get_cached_value("CRM Deal Status", deal.status, "type")
 	return status_type == "Won"
+
+
+def resolve_customer_for_deal(crm_deal: str | None) -> str | None:
+	"""Return the ERPNext Customer linked to `crm_deal`, without triggering Customer creation."""
+	if not crm_deal or not isinstance(crm_deal, str) or not frappe.db.exists("DocType", "Customer"):
+		return None
+	if frappe.db.exists("DocType", "CRM Deal") and frappe.db.has_column("CRM Deal", "erpnext_customer"):
+		customer = frappe.db.get_value("CRM Deal", crm_deal, "erpnext_customer")
+		if customer and frappe.db.exists("Customer", customer):
+			return customer
+	if frappe.db.has_column("Customer", "crm_deal"):
+		customer = frappe.db.exists("Customer", {"crm_deal": crm_deal})
+		if customer:
+			return customer
+	return None
+
+
+def format_deal_address(crm_deal: str | None) -> str:
+	"""Return formatted CRM Organization primary address text for a CRM Deal."""
+	if not crm_deal or not frappe.db.exists("DocType", "CRM Deal") or not frappe.db.exists("CRM Deal", crm_deal):
+		return ""
+	organization = frappe.db.get_value("CRM Deal", crm_deal, "organization")
+	if not organization or not frappe.db.exists("DocType", "CRM Organization"):
+		return ""
+	address_name = frappe.db.get_value("CRM Organization", organization, "address")
+	if not address_name or not frappe.db.exists("Address", address_name):
+		return ""
+	addr = frappe.db.get_value(
+		"Address",
+		address_name,
+		["address_line1", "address_line2", "city", "state", "pincode", "country"],
+		as_dict=True,
+	)
+	if not addr:
+		return ""
+	parts = [addr.get(k) for k in ("address_line1", "address_line2", "city", "state", "pincode", "country") if addr.get(k)]
+	return ", ".join(parts)
+
+
+def _ensure_customer_for_won_deal(deal) -> str | None:
+	customer = resolve_customer_for_deal(deal.name)
+	if customer:
+		return customer
+	if not is_confirmed_deal(deal):
+		return None
+	try:
+		from crm.fcrm.doctype.erpnext_crm_settings.erpnext_crm_settings import check_customer_for_deal
+
+		customer = check_customer_for_deal(deal.name)
+	except Exception:
+		frappe.clear_messages()
+		customer = resolve_customer_for_deal(deal.name)
+	return customer
+
+
+def sync_projects_from_deal(crm_deal: str | None, customer: str | None = None) -> int:
+	"""Synchronize Customer ("dealer"), site address, and partner type onto linked Fenestration Projects."""
+	if (
+		not crm_deal
+		or not isinstance(crm_deal, str)
+		or not frappe.db.exists("DocType", "CRM Deal")
+		or not frappe.db.exists("CRM Deal", crm_deal)
+		or not frappe.db.has_column("Fenestration Project", "crm_deal")
+	):
+		return 0
+
+	project_names = frappe.get_all("Fenestration Project", {"crm_deal": crm_deal}, pluck="name")
+	if not project_names:
+		return 0
+
+	deal_fields = ["name", "organization", "lead_name", "status"]
+	if frappe.db.has_column("CRM Deal", "fen_partner_type"):
+		deal_fields.append("fen_partner_type")
+	deal = frappe.db.get_value("CRM Deal", crm_deal, deal_fields, as_dict=True)
+	if not deal:
+		return 0
+
+	resolved_customer = customer or resolve_customer_for_deal(crm_deal)
+	address_text = format_deal_address(crm_deal)
+	deal_partner = deal.get("fen_partner_type") if deal.get("fen_partner_type") in VALID_PARTNER_TYPES else None
+
+	updated_count = 0
+	for proj_name in project_names:
+		proj = frappe.get_doc("Fenestration Project", proj_name)
+		dirty = False
+
+		if resolved_customer and proj.customer != resolved_customer:
+			proj.customer = resolved_customer
+			dirty = True
+
+		if address_text and not (proj.site_address or "").strip() and not proj.get("fen_skip_deal_address"):
+			proj.site_address = address_text
+			dirty = True
+
+		if deal_partner and proj.fen_partner_type != deal_partner:
+			proj.fen_partner_type = deal_partner
+			dirty = True
+		elif proj.fen_partner_type in VALID_PARTNER_TYPES:
+			proj.flags.preserve_partner_type = True
+
+		if dirty:
+			proj.flags.allow_sharing_field_update = True
+			proj.save(ignore_permissions=True)
+			updated_count += 1
+
+	return updated_count
 
 
 def sync_erpnext_crm_settings(doc, method=None) -> None:
@@ -123,13 +308,8 @@ def sync_erpnext_crm_settings(doc, method=None) -> None:
 	ensure_crm_form_scripts()
 
 
-def _desk_form_path(doctype: str, name: str) -> str:
-	"""Return a relative Desk path (e.g. /desk/quotation/SAL-QTN-...) that works on any host/origin."""
-	return urlparse(get_url_to_form(doctype, name)).path
-
-
 def sync_customer_partner_type_on_insert(doc, method=None) -> None:
-	"""Hook on Customer after_insert: propagate fen_partner_type and customer_group from linked CRM Deal."""
+	"""Hook on Customer after_insert: propagate fen_partner_type and sync linked Fenestration Projects."""
 	crm_deal = doc.get("crm_deal")
 	if (
 		not crm_deal
@@ -137,11 +317,22 @@ def sync_customer_partner_type_on_insert(doc, method=None) -> None:
 		or not frappe.db.exists("CRM Deal", crm_deal)
 	):
 		return
-	deal = frappe.db.get_value("CRM Deal", crm_deal, ["name", "fen_partner_type"], as_dict=True)
+	deal_fields = (
+		["name", "fen_partner_type"] if frappe.db.has_column("CRM Deal", "fen_partner_type") else ["name"]
+	)
+	deal = frappe.db.get_value("CRM Deal", crm_deal, deal_fields, as_dict=True)
 	if not deal:
 		return
 	partner_type = resolve_partner_type(deal, doc.name)
 	sync_customer_partner_type(doc.name, partner_type)
+	sync_projects_from_deal(crm_deal, customer=doc.name)
+
+
+def sync_projects_on_customer_link(doc, method=None) -> None:
+	"""Hook on Customer on_update: keep linked Fenestration Projects in sync when Deal/Customer changes."""
+	crm_deal = doc.get("crm_deal")
+	if crm_deal:
+		sync_projects_from_deal(crm_deal, customer=doc.name)
 
 
 def sync_customer_partner_group(doc, method=None) -> None:
@@ -156,347 +347,203 @@ def sync_customer_partner_group(doc, method=None) -> None:
 		doc.customer_group = target_group
 
 
-@frappe.whitelist()
-def get_deal_quotation_preview(crm_deal: str) -> dict:
-	"""Return structured Deal, Party (Dealer/Fabrication Partner/Own Client), and default Item details."""
-	from crm.fcrm.doctype.erpnext_crm_settings.erpnext_crm_settings import (
-		can_create_quotations,
-		get_local_customer,
-		get_organization_address,
-		get_primary_contact,
-	)
-
-	if not crm_deal or not frappe.db.exists("CRM Deal", crm_deal):
-		frappe.throw(_("CRM Deal {0} not found").format(crm_deal))
-	if not frappe.has_permission("CRM Deal", "read", crm_deal):
-		frappe.throw(_("Not permitted"), frappe.PermissionError)
-
-	deal = frappe.get_doc("CRM Deal", crm_deal)
-	customer = get_local_customer(crm_deal)
-	primary_contact_name = get_primary_contact(crm_deal)
-	primary_contact = next((c for c in deal.contacts if c.is_primary), None) or (
-		deal.contacts[0] if deal.contacts else None
-	)
-	address = get_organization_address(deal.organization)
-	address_parts = [
-		address.get(k)
-		for k in ("address_line1", "address_line2", "city", "state", "pincode", "country")
-		if address and address.get(k)
-	]
-
-	default_item_code = _existing_default_quotation_item()
-	items = []
-	for row in deal.products or []:
-		item_code = (
-			frappe.db.get_value("CRM Product", row.product_code, "erpnext_item_code")
-			if row.product_code
+def sync_projects_on_deal_won(doc, method=None) -> None:
+	"""Hook on CRM Deal on_update: when Won or updated, ensure Customer links to all Fenestration Projects."""
+	if (
+		not doc
+		or not isinstance(doc.get("name"), str)
+		or not frappe.db.exists("DocType", "CRM Deal")
+		or not frappe.db.exists("DocType", "Customer")
+	):
+		return
+	customer = resolve_customer_for_deal(doc.name)
+	if not customer and is_confirmed_deal(doc):
+		customer = _ensure_customer_for_won_deal(doc)
+	if customer and frappe.db.exists("Customer", customer):
+		deal_partner = (
+			doc.get("fen_partner_type") if doc.get("fen_partner_type") in VALID_PARTNER_TYPES else None
+		)
+		existing_cust_type = (
+			frappe.db.get_value("Customer", customer, "fen_partner_type")
+			if frappe.db.has_column("Customer", "fen_partner_type")
 			else None
 		)
-		qty = flt(row.qty) or 1
-		rate = flt(row.rate)
-		amount = flt(row.amount) or round(qty * rate, 2)
-		items.append(
-			{
-				"item_code": item_code or default_item_code,
-				"item_name": row.product_name or row.product_code or _deal_display_name(deal),
-				"description": row.product_name or _deal_display_name(deal),
-				"qty": qty,
-				"rate": rate,
-				"amount": amount,
-			}
-		)
+		if deal_partner or not existing_cust_type:
+			sync_customer_partner_type(customer, resolve_partner_type(doc, customer))
+	sync_projects_from_deal(doc.name, customer=customer)
 
-	fallback_value = flt(deal.net_total) or flt(deal.deal_value) or flt(deal.expected_deal_value) or 0.0
-	if not items:
-		items.append(
-			{
-				"item_code": default_item_code,
-				"item_name": f"Fenestration Package — {_deal_display_name(deal)}",
-				"description": f"Quotation for confirmed deal {deal.name} ({_deal_display_name(deal)})",
-				"qty": 1,
-				"rate": fallback_value,
-				"amount": fallback_value,
-			}
-		)
 
-	total_value = round(
-		sum(flt(i.get("amount") or flt(i.get("qty", 1)) * flt(i.get("rate", 0))) for i in items), 2
+@frappe.whitelist()
+def get_deal_project_prefill(crm_deal: str) -> dict:
+	"""Return CRM Deal fields used to pre-fill the Fenestration New Project dialog (unsaved)."""
+	if (
+		not crm_deal
+		or not isinstance(crm_deal, str)
+		or not frappe.db.exists("DocType", "CRM Deal")
+		or not frappe.db.exists("CRM Deal", crm_deal)
+	):
+		frappe.throw(_("CRM Deal {0} not found").format(crm_deal))
+	frappe.has_permission("CRM Deal", "read", crm_deal, throw=True)
+
+	deal_fields = ["name", "organization", "lead_name", "status", "territory"]
+	if frappe.db.has_column("CRM Deal", "fen_partner_type"):
+		deal_fields.append("fen_partner_type")
+	deal = frappe.db.get_value("CRM Deal", crm_deal, deal_fields, as_dict=True)
+	if not deal:
+		frappe.throw(_("CRM Deal {0} not found").format(crm_deal))
+
+	partner_type = (
+		deal.get("fen_partner_type")
+		if deal.get("fen_partner_type") in VALID_PARTNER_TYPES
+		else "Own Client"
 	)
-	partner_type = resolve_partner_type(deal, customer)
 
 	return {
 		"crm_deal": deal.name,
-		"deal_name": _deal_display_name(deal),
-		"status": deal.status,
-		"is_confirmed": _is_confirmed_deal(deal),
-		"can_create_quotations": bool(can_create_quotations()),
-		"currency": deal.currency
-		or frappe.db.get_single_value("Global Defaults", "default_currency")
-		or "INR",
-		"transaction_date": nowdate(),
-		"valid_till": add_days(nowdate(), 30),
-		"quotation_value": total_value,
-		"dealer": {
-			"customer": customer or "",
-			"customer_name": (
-				frappe.db.get_value("Customer", customer, "customer_name")
-				if customer
-				else _deal_display_name(deal)
-			),
-			"partner_type": partner_type,
-			"contact_person": primary_contact_name or (primary_contact.contact if primary_contact else ""),
-			"contact_display": (primary_contact.full_name if primary_contact else deal.lead_name) or "",
-			"contact_email": (primary_contact.email if primary_contact else deal.email) or "",
-			"contact_mobile": (primary_contact.mobile_no if primary_contact else deal.mobile_no) or "",
-			"territory": deal.territory or "",
-			"address_display": ", ".join(address_parts),
-		},
-		"items": items,
+		"deal_label": _deal_display_name(deal),
+		"project_title": _deal_display_name(deal),
+		"organization": deal.get("organization") or "",
+		"lead_name": deal.get("lead_name") or "",
+		"status": deal.get("status") or "",
+		"site_address": format_deal_address(deal.name) or (deal.get("territory") or ""),
+		"fen_partner_type": partner_type,
+		"customer": resolve_customer_for_deal(deal.name) or "",
 	}
 
 
 @frappe.whitelist()
-def get_item_quotation_defaults(item_code: str, currency: str | None = None) -> dict:
-	"""Return item_name, description, uom, and default selling rate for a selected ERPNext Item."""
-	if not item_code or not frappe.db.exists("Item", item_code):
-		return {}
-	if not frappe.has_permission("Item", "read", item_code):
-		frappe.throw(_("Not permitted to read Item"), frappe.PermissionError)
-
-	item = frappe.db.get_value(
-		"Item",
-		item_code,
-		["item_code", "item_name", "description", "stock_uom", "standard_rate"],
-		as_dict=True,
-	)
-	if not item:
-		return {}
-
-	rate = flt(item.standard_rate)
-	if frappe.db.exists("DocType", "Item Price"):
-		price_filters = {"item_code": item_code, "selling": 1}
-		if currency:
-			price_filters["currency"] = currency
-		price = frappe.db.get_value(
-			"Item Price",
-			price_filters,
-			"price_list_rate",
-			order_by="modified desc",
-		)
-		if price is None and currency:
-			price = frappe.db.get_value(
-				"Item Price",
-				{"item_code": item_code, "selling": 1},
-				"price_list_rate",
-				order_by="modified desc",
-			)
-		if price is not None:
-			rate = flt(price)
-
-	return {
-		"item_code": item.item_code,
-		"item_name": item.item_name or item.item_code,
-		"description": item.description or item.item_name or item.item_code,
-		"uom": item.stock_uom or "Nos",
-		"rate": rate,
-	}
-
-
-@frappe.whitelist(methods=["POST"])
-def create_quotation_from_deal(
-	crm_deal: str,
-	valid_till: str | None = None,
-	partner_type: str | None = None,
-	items: str | list | None = None,
-	quotation_value: float | str | None = None,
-	tc_name: str | None = None,
-	terms: str | None = None,
-) -> dict:
-	"""Create an ERPNext Quotation directly from a confirmed (Won) CRM Deal."""
-	from crm.fcrm.doctype.erpnext_crm_settings.erpnext_crm_settings import (
-		_get_enabled_settings,
-		check_customer_for_deal,
-		get_organization_address,
-		get_primary_contact,
-		notify_deal_quotation_change,
-	)
-
-	settings = _get_enabled_settings()
-	if settings.is_erpnext_in_different_site:
-		frappe.throw(_("Direct quotation creation is supported only for same-site ERPNext."))
-
-	if not crm_deal or not frappe.db.exists("CRM Deal", crm_deal):
-		frappe.throw(_("CRM Deal {0} not found").format(crm_deal))
-	if not frappe.has_permission("CRM Deal", "read", crm_deal):
-		frappe.throw(_("Not permitted to read CRM Deal"), frappe.PermissionError)
-	if not frappe.has_permission("Quotation", "create"):
-		frappe.throw(_("Not permitted to create Quotation"), frappe.PermissionError)
-
-	deal = frappe.get_doc("CRM Deal", crm_deal)
-	if not _is_confirmed_deal(deal):
-		frappe.throw(
-			_("Only confirmed (Won) deals can create a Quotation. Current status: {0}").format(deal.status),
-			frappe.ValidationError,
-		)
-
-	customer = check_customer_for_deal(crm_deal)
-	if not customer:
-		frappe.throw(_("Could not resolve or create ERPNext Customer for deal {0}").format(crm_deal))
-
-	resolved_partner_type = resolve_partner_type(deal, customer, override=partner_type)
-	sync_customer_partner_type(customer, resolved_partner_type)
+def get_deal_projects(crm_deal: str) -> list[dict]:
+	"""Return Fenestration Projects linked to `crm_deal` with design counts and derived stage."""
 	if (
-		frappe.db.has_column("CRM Deal", "fen_partner_type")
-		and deal.get("fen_partner_type") != resolved_partner_type
+		not crm_deal
+		or not isinstance(crm_deal, str)
+		or not frappe.db.exists("DocType", "CRM Deal")
+		or not frappe.db.exists("CRM Deal", crm_deal)
 	):
-		frappe.db.set_value(
-			"CRM Deal", deal.name, "fen_partner_type", resolved_partner_type, update_modified=False
-		)
+		return []
+	if not frappe.has_permission("CRM Deal", "read", crm_deal):
+		frappe.throw(_("Not permitted"), frappe.PermissionError)
+	if not frappe.has_permission("Fenestration Project", "read"):
+		return []
+	if not frappe.db.has_column("Fenestration Project", "crm_deal"):
+		return []
 
-	parsed_items = frappe.parse_json(items) if isinstance(items, str) else (items or [])
-	if not parsed_items:
-		preview = get_deal_quotation_preview(crm_deal)
-		parsed_items = preview["items"]
+	projects = frappe.get_list(
+		"Fenestration Project",
+		filters={"crm_deal": crm_deal},
+		fields=["name", "project_title", "customer", "quotation", "fen_partner_type", "modified"],
+		order_by="modified desc",
+		limit_page_length=50,
+	)
+	if not projects:
+		return []
 
-	fallback_item_code = None
-	quotation_items = []
-	for row in parsed_items:
-		item_code = (row.get("item_code") or "").strip()
-		if not item_code or not frappe.db.exists("Item", item_code):
-			if not fallback_item_code:
-				fallback_item_code = _get_or_create_deal_quotation_item()
-			item_code = fallback_item_code
-		qty = flt(row.get("qty")) or 1.0
-		rate = flt(row.get("rate"))
-		if len(parsed_items) == 1 and quotation_value is not None and flt(quotation_value) > 0 and rate == 0:
-			rate = round(flt(quotation_value) / qty, 2)
-		quotation_items.append(
+	from onebook_fenestration.fenestration.pipeline import (
+		_aggregate_design_stats,
+		_derive_project_stage,
+		_resolve_quotation_stages,
+	)
+
+	names = [p["name"] for p in projects]
+	design_stats = _aggregate_design_stats(names)
+	quote_stages = _resolve_quotation_stages([p["quotation"] for p in projects if p.get("quotation")])
+
+	out = []
+	for p in projects:
+		ds = design_stats.get(p["name"], {"design_count": 0, "window_qty": 0})
+		q_name = p.get("quotation")
+		stage = _derive_project_stage(ds["design_count"], quote_stages.get(q_name) if q_name else None)
+		out.append(
 			{
-				"item_code": item_code,
-				"item_name": row.get("item_name") or _deal_display_name(deal),
-				"description": row.get("description") or row.get("item_name") or _deal_display_name(deal),
-				"qty": qty,
-				"price_list_rate": rate,
-				"rate": rate,
+				"name": p["name"],
+				"project_title": p.get("project_title") or p["name"],
+				"customer": p.get("customer") or "",
+				"quotation": q_name or "",
+				"fen_partner_type": p.get("fen_partner_type") or "Dealer",
+				"design_count": int(ds.get("design_count") or 0),
+				"window_qty": int(ds.get("window_qty") or 0),
+				"stage": stage,
+				"url": f"/fenestration/projects/{quote(p['name'], safe='')}",
 			}
 		)
-
-	if not quotation_items:
-		fallback_item_code = _get_or_create_deal_quotation_item()
-		val = flt(quotation_value) or flt(deal.net_total) or flt(deal.deal_value) or 0.0
-		quotation_items.append(
-			{
-				"item_code": fallback_item_code,
-				"item_name": f"Fenestration Package — {_deal_display_name(deal)}",
-				"description": f"Quotation for confirmed deal {deal.name} ({_deal_display_name(deal)})",
-				"qty": 1.0,
-				"price_list_rate": val,
-				"rate": val,
-			}
-		)
-
-	contact_person = get_primary_contact(crm_deal)
-	address = get_organization_address(deal.organization)
-	address_name = address.get("name") if address else None
-
-	quotation = frappe.new_doc("Quotation")
-	quotation.quotation_to = "Customer"
-	quotation.party_name = customer
-	quotation.company = _default_company(settings)
-	quotation.transaction_date = nowdate()
-	quotation.valid_till = valid_till or add_days(nowdate(), 30)
-	quotation.crm_deal = deal.name
-	if deal.currency:
-		quotation.currency = deal.currency
-	if contact_person and frappe.db.exists("Contact", contact_person):
-		quotation.contact_person = contact_person
-	if address_name and frappe.db.exists("Address", address_name):
-		quotation.customer_address = address_name
-	if tc_name and frappe.db.exists("Terms and Conditions", tc_name):
-		quotation.tc_name = tc_name
-	if terms:
-		quotation.terms = terms
-	if frappe.db.has_column("Quotation", "fen_deal_name"):
-		quotation.fen_deal_name = _deal_display_name(deal)
-	if frappe.db.has_column("Quotation", "fen_partner_type"):
-		quotation.fen_partner_type = resolved_partner_type
-
-	for row in quotation_items:
-		quotation.append("items", row)
-
-	quotation.set_missing_values()
-	quotation.calculate_taxes_and_totals()
-	quotation.insert()
-	notify_deal_quotation_change(quotation)
-
-	return {
-		"name": quotation.name,
-		"crm_deal": deal.name,
-		"deal_name": _deal_display_name(deal),
-		"customer": customer,
-		"customer_name": quotation.customer_name or customer,
-		"partner_type": resolved_partner_type,
-		"contact_display": quotation.contact_display or "",
-		"contact_email": quotation.contact_email or "",
-		"contact_mobile": quotation.contact_mobile or "",
-		"status": quotation.status,
-		"transaction_date": str(quotation.transaction_date),
-		"valid_till": str(quotation.valid_till) if quotation.valid_till else "",
-		"grand_total": flt(quotation.grand_total),
-		"rounded_total": flt(quotation.rounded_total or quotation.grand_total),
-		"currency": quotation.currency,
-		"url": _desk_form_path("Quotation", quotation.name),
-	}
+	return out
 
 
 @frappe.whitelist()
 def get_deal_quotations(crm_deal: str) -> list[dict]:
-	"""Override crm's get_deal_quotations to enrich rows with deal_name, contact details, and partner_type."""
-	from crm.fcrm.doctype.erpnext_crm_settings.erpnext_crm_settings import (
-		_get_enabled_settings,
-	)
-	from crm.fcrm.doctype.erpnext_crm_settings.erpnext_crm_settings import (
-		get_deal_quotations as crm_get_deal_quotations,
-	)
-
-	if not crm_deal or not frappe.has_permission("CRM Deal", "read", crm_deal):
+	"""Return Quotations belonging to Fenestration Projects linked to `crm_deal`; links open project designs."""
+	if (
+		not crm_deal
+		or not isinstance(crm_deal, str)
+		or not frappe.db.exists("DocType", "CRM Deal")
+		or not frappe.db.exists("CRM Deal", crm_deal)
+	):
+		return []
+	frappe.has_permission("CRM Deal", "read", crm_deal, throw=True)
+	if not frappe.has_permission("Fenestration Project", "read") or not frappe.has_permission("Quotation", "read"):
+		return []
+	if not frappe.db.has_column("Fenestration Project", "crm_deal"):
 		return []
 
-	try:
-		settings = _get_enabled_settings()
-	except Exception:
-		return []
-
-	if settings.is_erpnext_in_different_site:
-		return crm_get_deal_quotations(crm_deal)
-
-	if not frappe.has_permission("Quotation", ptype="read"):
-		return []
-
-	deal_title = ""
-	if frappe.db.exists("CRM Deal", crm_deal):
-		d = frappe.db.get_value("CRM Deal", crm_deal, ["organization", "lead_name"], as_dict=True)
-		deal_title = (d.organization or d.lead_name or crm_deal) if d else crm_deal
-
-	fields = list(QUOTATION_LIST_FIELDS)
-	if frappe.db.has_column("Quotation", "fen_deal_name"):
-		fields.append("fen_deal_name")
-	if frappe.db.has_column("Quotation", "fen_partner_type"):
-		fields.append("fen_partner_type")
-
-	rows = frappe.get_list(
-		"Quotation",
+	linked_projects = frappe.get_list(
+		"Fenestration Project",
 		filters={"crm_deal": crm_deal},
+		fields=["name", "project_title", "quotation", "fen_partner_type"],
+		order_by="modified desc",
+		limit_page_length=100,
+	)
+	if not linked_projects:
+		return []
+
+	project_map = {p["name"]: p for p in linked_projects}
+	explicit_quotes = {p["quotation"]: p["name"] for p in linked_projects if p.get("quotation")}
+	has_fen_project = frappe.db.has_column("Quotation", "fen_project")
+
+	or_filters = {}
+	if has_fen_project:
+		or_filters["fen_project"] = ["in", list(project_map.keys())]
+	if explicit_quotes:
+		or_filters["name"] = ["in", list(explicit_quotes.keys())]
+	if not or_filters:
+		return []
+
+	fields = [f for f in QUOTATION_LIST_FIELDS if f != "fen_project" or has_fen_project]
+	quote_rows = frappe.get_list(
+		"Quotation",
+		or_filters=or_filters,
+		filters={"docstatus": ["!=", 2]},
 		fields=fields,
 		order_by="modified desc",
-		limit_page_length=0,
+		limit_page_length=100,
 	)
-	has_customer_partner = frappe.db.has_column("Customer", "fen_partner_type")
-	for row in rows:
-		row["url"] = _desk_form_path("Quotation", row["name"])
-		row["deal_name"] = row.get("fen_deal_name") or deal_title or crm_deal
-		partner_type = row.get("fen_partner_type")
-		if not partner_type and has_customer_partner and row.get("party_name"):
-			partner_type = frappe.db.get_value("Customer", row["party_name"], "fen_partner_type")
-		row["partner_type"] = partner_type or "Dealer"
-	return rows
+
+	from onebook_fenestration.fenestration.pipeline import _aggregate_design_stats
+
+	design_stats = _aggregate_design_stats(list(project_map.keys()))
+
+	out = []
+	seen_quotes: set[str] = set()
+	for row in quote_rows:
+		q_name = row.get("name")
+		if not q_name or q_name in seen_quotes:
+			continue
+		raw_proj = row.get("fen_project")
+		proj_name = raw_proj if raw_proj in project_map else explicit_quotes.get(q_name, "")
+		if not proj_name or proj_name not in project_map:
+			continue
+		seen_quotes.add(q_name)
+		proj = project_map[proj_name]
+		ds = design_stats.get(proj_name, {"design_count": 0, "window_qty": 0})
+		out.append(
+			{
+				**row,
+				"fen_project": proj_name,
+				"project_title": proj.get("project_title") or proj_name,
+				"design_count": int(ds.get("design_count") or 0),
+				"window_qty": int(ds.get("window_qty") or 0),
+				"partner_type": proj.get("fen_partner_type") or "Dealer",
+				"rounded_total": flt(row.get("rounded_total") or row.get("grand_total")),
+				"url": f"/fenestration/projects/{quote(proj_name, safe='')}",
+			}
+		)
+	return out

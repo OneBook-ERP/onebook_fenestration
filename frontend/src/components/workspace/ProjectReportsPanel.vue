@@ -19,8 +19,26 @@
 						{{ r.description }}
 					</p>
 				</div>
-				<div class="mt-4 flex items-center justify-between border-t border-gray-100 pt-3">
-					<span class="text-[11px] font-medium text-gray-400">{{ r.tag }}</span>
+				<div
+					class="mt-4 flex items-center justify-between gap-2 border-t border-gray-100 pt-3"
+				>
+					<div v-if="r.hasKerfSelector" class="flex items-center gap-1.5">
+						<label for="cut-opt-kerf" class="text-[11px] font-medium text-gray-500">
+							Blade kerf
+						</label>
+						<select
+							id="cut-opt-kerf"
+							v-model="selectedKerf"
+							data-testid="cut-opt-kerf-select"
+							class="h-6 rounded border border-gray-200 bg-gray-50 px-1.5 text-[11px] font-medium text-gray-700 focus:border-blue-500 focus:outline-none"
+						>
+							<option value="">Default</option>
+							<option v-for="k in kerfOptions" :key="k" :value="String(k)">
+								{{ k }} mm
+							</option>
+						</select>
+					</div>
+					<span v-else class="text-[11px] font-medium text-gray-400">{{ r.tag }}</span>
 					<Button
 						size="sm"
 						variant="subtle"
@@ -37,13 +55,16 @@
 
 <script setup lang="ts">
 import { Button } from "frappe-ui";
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import { printPdfUrl } from "@/print";
 
 const props = defineProps<{
 	project: string;
 	quotation?: string | null;
 }>();
+
+const kerfOptions = [4, 5, 6, 7, 8, 9, 10];
+const selectedKerf = ref("");
 
 const reports = computed(() => [
 	{
@@ -67,12 +88,18 @@ const reports = computed(() => [
 		),
 	},
 	{
-		title: "Cutting Sheet",
+		title: "Cut Optimization",
 		description:
-			"Profile cut optimisation with stock bar diagrams, miter angles, residuals, and wastage summary.",
+			"Finish-aware profile cut optimization with 45° miter diagrams, blade kerf (4–10 mm), -20 mm end trim, and minimal waste.",
 		icon: "lucide-scissors",
-		tag: "Cut Optimisation PDF",
-		url: printPdfUrl("Fenestration Project", props.project, "Fenestration Cutting Sheet"),
+		tag: "Cut Optimization PDF",
+		hasKerfSelector: true,
+		url: printPdfUrl(
+			"Fenestration Project",
+			props.project,
+			"Fenestration Cutting Sheet",
+			selectedKerf.value ? { kerf_mm: selectedKerf.value } : undefined
+		),
 	},
 	{
 		title: "Assembly Summary",

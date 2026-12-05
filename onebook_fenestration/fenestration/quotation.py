@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 
 import frappe
 from frappe import _
@@ -12,6 +13,7 @@ from onebook_fenestration.fenestration.doctype.fenestration_project.fenestration
 from onebook_fenestration.fenestration.quote_party import (
 	company_address,
 	customer_addresses,
+	deal_addresses,
 	gst_template,
 	is_export,
 	tax_address,
@@ -35,11 +37,21 @@ PARTY_FIELDS = (
 	"contact_display",
 	"contact_email",
 	"contact_mobile",
+	"contact_phone",
+	"contact_designation",
+	"contact_department",
 	"customer_group",
 	"territory",
+	"tax_category",
+	"tax_id",
+	"payment_terms_template",
+	"sales_partner",
+	"commission_rate",
 	"billing_address_gstin",
 	"gst_category",
 	"place_of_supply",
+	"crm_deal",
+	"fen_deal_name",
 )
 DESIGN_FIELDS = (
 	"name",
@@ -87,7 +99,18 @@ def make_quotation(project: str) -> str:
 	"""Build (or rebuild the draft of) the project's ERPNext Quotation; returns its name."""
 	frappe.has_permission("Fenestration Project", "write", project, throw=True)
 	project_doc = frappe.get_doc("Fenestration Project", project)
-	project_doc.company = project_doc.company or default_company()
+	saved_company = project_doc.company or default_company()
+	project_doc.company = saved_company
+	if not project_doc.customer and project_doc.get("crm_deal"):
+		from onebook_fenestration.crm.quotation import _ensure_customer_for_won_deal, sync_projects_from_deal
+
+		deal_name = project_doc.crm_deal
+		if frappe.db.exists("DocType", "CRM Deal") and frappe.db.exists("CRM Deal", deal_name):
+			deal_doc = frappe.get_doc("CRM Deal", deal_name)
+			customer = _ensure_customer_for_won_deal(deal_doc)
+			sync_projects_from_deal(deal_name, customer=customer)
+			project_doc.reload()
+			project_doc.company = project_doc.company or saved_company
 	quotation = _target_quotation(project_doc)
 	if quotation.is_new():
 		frappe.has_permission("Quotation", "create", throw=True)
@@ -107,27 +130,79 @@ def make_quotation(project: str) -> str:
 
 
 def current_designs(project: str, fields) -> list:
-	"""The project's designs that a copy has not superseded, by design ref."""
-	return frappe.get_all(
+	"""The project's designs that a copy has not superseded, ordered cleanly."""
+	req_fields = list(fields)
+	has_col = frappe.db.has_column("Window Design", "design_order")
+	if has_col and "design_order" not in req_fields:
+		req_fields.append("design_order")
+	if "design_ref" not in req_fields:
+		req_fields.append("design_ref")
+	rows = frappe.get_all(
 		"Window Design",
 		{"project": project, "superseded_by": ("is", "not set")},
-		fields,
-		order_by="design_ref",
+		req_fields,
+		order_by="design_ref asc",
 	)
+	if has_col:
+		rows = sorted(
+			rows,
+			key=lambda r: (
+				0 if int(r.get("design_order") or 0) > 0 else 1,
+				int(r.get("design_order") or 0),
+				tuple(
+					(0, int(tok)) if tok.isdigit() else (1, tok.lower())
+					for tok in re.split(r"(\d+)", str(r.get("design_ref") or ""))
+					if tok
+				),
+				str(r.get("design_ref") or ""),
+			),
+		)
+	return rows
 
 
 def quote_status(project: str) -> dict:
 	frappe.has_permission("Fenestration Project", "read", project, throw=True)
-	name = frappe.db.get_value("Fenestration Project", project, "quotation")
+	proj_fields = ["quotation", "customer"]
+	if frappe.db.has_column("Fenestration Project", "crm_deal"):
+		proj_fields.append("crm_deal")
+	proj_row = frappe.db.get_value("Fenestration Project", project, proj_fields, as_dict=True) or frappe._dict()
+	deal_info = {}
+	if proj_row.get("crm_deal"):
+		from onebook_fenestration.crm.quotation import get_deal_display_details
+
+		deal_info = get_deal_display_details(proj_row.get("crm_deal"))
+		if not deal_info:
+			deal_info = {
+				"crm_deal": proj_row.get("crm_deal"),
+				"deal_organization": "",
+				"deal_lead_name": "",
+				"deal_display_name": proj_row.get("crm_deal"),
+			}
+
+	name = proj_row.get("quotation")
 	if not name or not frappe.has_permission("Quotation", "read", name):
-		return {"quotation": None}
-	fields = ("docstatus", "status", "grand_total", "rounded_total", "net_total", "total_taxes_and_charges")
+		return {"quotation": None, **deal_info}
+	fields = (
+		"docstatus",
+		"status",
+		"grand_total",
+		"rounded_total",
+		"rounding_adjustment",
+		"disable_rounded_total",
+		"net_total",
+		"total_taxes_and_charges",
+	)
 	values = frappe.db.get_value("Quotation", name, fields, as_dict=True)
 	if not values:
-		return {"quotation": None}
-	values["rounded_total"] = values.rounded_total or values.grand_total
+		return {"quotation": None, **deal_info}
+	disable_rt = cint(values.pop("disable_rounded_total", 0))
+	rounding_adj = flt(values.pop("rounding_adjustment", 0))
+	if values.rounded_total is None or disable_rt or (
+		flt(values.rounded_total) == 0 and flt(values.grand_total) != 0 and rounding_adj == 0
+	):
+		values["rounded_total"] = values.grand_total
 	stale = _staleness(project, name)
-	return {"quotation": name, **values, "stale": stale, "is_stale": _is_stale(stale)}
+	return {"quotation": name, **values, "stale": stale, "is_stale": _is_stale(stale), **deal_info}
 
 
 def design_hash(design) -> str:
@@ -141,10 +216,6 @@ def design_hash(design) -> str:
 		"unit_price": flt(design.unit_price),
 	}
 	return hashlib.sha1(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:16]
-
-
-def _is_stale(stale: dict) -> bool:
-	return bool(stale["changed"] or stale["added"] or stale["removed"] or stale["transport_changed"])
 
 
 def _staleness(project: str, quotation: str) -> dict:
@@ -169,6 +240,7 @@ def _staleness(project: str, quotation: str) -> dict:
 			"added": [],
 			"removed": [],
 			"transport_changed": abs(transport - project_transport) > 0.005,
+			"order_changed": False,
 		}
 	by_name = {design.name: design for design in designs}
 	quoted = {line.fen_window_design for line in lines if line.fen_window_design}
@@ -190,16 +262,30 @@ def _staleness(project: str, quotation: str) -> dict:
 	]
 	transport = sum(flt(line.amount) for line in lines if line.item_code == TRANSPORT_ITEM)
 	project_transport = flt(frappe.db.get_value("Fenestration Project", project, "transport_charges"))
+	quoted_seq = [line.fen_window_design for line in lines if line.item_code == WINDOW_ITEM and line.fen_window_design]
+	current_seq = [design.name for design in designs]
+	order_changed = bool(quoted_seq and len(quoted_seq) == len(current_seq) and set(quoted_seq) == set(current_seq) and quoted_seq != current_seq)
 	return {
 		"changed": changed,
 		"added": [design.design_ref for design in designs if design.name not in quoted],
 		"removed": removed,
 		"transport_changed": abs(transport - project_transport) > 0.005,
+		"order_changed": order_changed,
 	}
 
 
+def _is_stale(stale: dict) -> bool:
+	return bool(
+		stale["changed"]
+		or stale["added"]
+		or stale["removed"]
+		or stale["transport_changed"]
+		or stale.get("order_changed")
+	)
+
+
 def check_quotable(project, designs: list[dict]) -> None:
-	if not project.customer:
+	if not project.get("crm_deal") and not project.customer:
 		raise QuoteNotReady(_("Set a customer on the project"))
 	if not project.company:
 		raise QuoteNotReady(_("Set a company on the project"))
@@ -271,8 +357,17 @@ class QuotationBuilder:
 					design_hash(design),
 				)
 		if flt(self.project.transport_charges) > 0:
-			self.add_line(TRANSPORT_ITEM, 1, self.project.transport_charges)
+			self.add_line(
+				TRANSPORT_ITEM,
+				1,
+				self.project.transport_charges,
+				text=(_("Transportation"), _("Transportation & Delivery Charges")),
+			)
 		self.set_taxes()
+		if not (self.quotation.get("address_display") or "").strip() and (
+			self.project.get("site_address") or ""
+		).strip():
+			self.quotation.address_display = self.project.site_address.strip()
 		self.quotation.save()
 
 	def _add_material_supply_lines(self) -> None:
@@ -321,15 +416,42 @@ class QuotationBuilder:
 			for fieldname in PARTY_FIELDS:
 				if quotation.meta.has_field(fieldname):
 					quotation.set(fieldname, None)
-		billing, shipping = customer_addresses(project.customer)
+			if quotation.meta.has_field("payment_schedule"):
+				quotation.set("payment_schedule", [])
+		deal_name = (project.get("crm_deal") or "").strip()
+		has_deal = bool(
+			deal_name
+			and frappe.db.exists("DocType", "CRM Deal")
+			and frappe.db.exists("CRM Deal", deal_name)
+		)
+		deal_row = (
+			frappe.db.get_value(
+				"CRM Deal",
+				deal_name,
+				["organization", "lead_name", "contact", "email", "mobile_no", "phone"],
+				as_dict=True,
+			)
+			if has_deal
+			else None
+		)
+		billing, shipping = (None, None)
+		if project.customer:
+			billing, shipping = customer_addresses(project.customer)
+		if has_deal and (not billing and not shipping):
+			deal_billing, deal_shipping = deal_addresses(
+				deal_name, deal_row.get("organization") if deal_row else None
+			)
+			billing = billing or deal_billing
+			shipping = shipping or deal_shipping
+
 		header = {
 			"company": project.company,
 			# A customer's own currency must not leak in: design prices are in company currency.
 			"currency": frappe.get_cached_value("Company", project.company, "default_currency"),
 			"conversion_rate": 1,
 			"plc_conversion_rate": 1,
-			"quotation_to": "Customer",
-			"party_name": project.customer,
+			"quotation_to": "CRM Deal" if has_deal else "Customer",
+			"party_name": deal_name if has_deal else project.customer,
 			"customer_address": billing,
 			"shipping_address_name": shipping,
 			"ignore_pricing_rule": 1,
@@ -339,7 +461,19 @@ class QuotationBuilder:
 		}
 		if quotation.meta.has_field("fen_partner_type"):
 			header["fen_partner_type"] = self.partner_type
+		if deal_name:
+			if quotation.meta.has_field("crm_deal"):
+				header["crm_deal"] = deal_name
+			deal_title = (
+				(deal_row.get("organization") or deal_row.get("lead_name") or deal_name)
+				if deal_row
+				else deal_name
+			)
+			header["customer_name"] = deal_title
+			if quotation.meta.has_field("fen_deal_name"):
+				header["fen_deal_name"] = str(deal_title)[:140]
 		quotation.update(header)
+		_hydrate_deal_party_details(quotation, project, has_deal, deal_name, deal_row, today, billing, shipping)
 		if frappe.db.exists("Letter Head", DEFAULT_LETTER_HEAD):
 			quotation.letter_head = DEFAULT_LETTER_HEAD
 		terms = project.terms or (
@@ -352,6 +486,9 @@ class QuotationBuilder:
 
 			quotation.tc_name = terms
 			quotation.terms = get_terms_and_conditions(terms, quotation.as_dict())
+		else:
+			quotation.tc_name = None
+			quotation.terms = None
 
 	def add_line(self, item_code, qty, rate, text=None, design=None, hash_=None, uom="Nos"):
 		# price_list_rate pinned to the rate so an Item Price on the generic item never overrides it
@@ -365,19 +502,138 @@ class QuotationBuilder:
 	def set_taxes(self):
 		"""Choose the GST template; ERPNext loads its rows and india_compliance validates them against the place of supply."""
 		address = tax_address(self.quotation.customer_address, self.quotation.shipping_address_name)
-		template = gst_template(self.project.company, self.project.customer, address)
-		if frappe.get_meta("Address").has_field("gstin") or frappe.db.exists(
-			"Sales Taxes and Charges Template", template
-		):
+		template = (
+			gst_template(self.project.company, self.project.customer, address)
+			if (self.project.customer or address)
+			else None
+		)
+		if template and frappe.db.exists("Sales Taxes and Charges Template", {"name": template, "disabled": 0}):
 			self.quotation.taxes_and_charges = template
 		else:
-			self.quotation.taxes_and_charges = None
+			self.quotation.taxes_and_charges = (
+				frappe.db.get_value(
+					"Sales Taxes and Charges Template",
+					{"company": self.project.company, "is_default": 1, "disabled": 0},
+					"name",
+				)
+				or None
+			)
 		if self.quotation.meta.has_field("is_export_with_gst"):
 			# The quote shows IGST for SEZ/Overseas; india_compliance rejects GST rows on exports under LUT.
 			self.quotation.is_export_with_gst = int(is_export(self.project.customer, address))
 		self.quotation.set("taxes", [])
 		self.quotation.run_method("set_missing_values")
 		self.quotation.calculate_taxes_and_totals()
+
+
+def _hydrate_deal_party_details(quotation, project, has_deal: bool, deal_name: str, deal_row, today: str, billing, shipping) -> None:
+	"""Fill address display, contact details, and GST/party metadata for CRM Deal Quotations."""
+	from erpnext.accounts.party import _get_party_details, render_address
+	from frappe.contacts.doctype.contact.contact import get_default_contact
+
+	if project.customer:
+		party_details = _get_party_details(
+			project.customer,
+			ignore_permissions=True,
+			doctype="Quotation",
+			company=project.company,
+			posting_date=today,
+			party_address=billing,
+			shipping_address=shipping,
+		)
+		for protected in (
+			"quotation_to",
+			"party_name",
+			"customer_name",
+			"currency",
+			"conversion_rate",
+			"plc_conversion_rate",
+			"taxes_and_charges",
+			"taxes",
+			"selling_price_list",
+			"price_list_currency",
+			"tc_name",
+			"terms",
+		):
+			party_details.pop(protected, None)
+		if not quotation.meta.has_field("sales_team"):
+			party_details.pop("sales_team", None)
+		quotation.update_if_missing(party_details)
+
+	if not has_deal:
+		return
+
+	if quotation.get("customer_address") and not (quotation.get("address_display") or "").strip():
+		quotation.address_display = render_address(quotation.customer_address, check_permissions=False) or ""
+	if quotation.get("shipping_address_name") and not (quotation.get("shipping_address") or "").strip():
+		quotation.shipping_address = render_address(quotation.shipping_address_name, check_permissions=False) or ""
+
+	primary_row = None
+	if frappe.db.exists("DocType", "CRM Contacts"):
+		rows = frappe.get_all(
+			"CRM Contacts",
+			filters={"parent": deal_name, "parenttype": "CRM Deal"},
+			fields=["contact", "full_name", "email", "mobile_no", "phone"],
+			order_by="is_primary desc, idx asc",
+			limit=1,
+		)
+		primary_row = rows[0] if rows else None
+
+	contact_name = (
+		quotation.get("contact_person")
+		or (primary_row and primary_row.get("contact"))
+		or (deal_row and deal_row.get("contact"))
+	)
+	if not contact_name:
+		org = deal_row.get("organization") if deal_row else None
+		contact_name = get_default_contact("CRM Deal", deal_name) or (
+			org and get_default_contact("CRM Organization", org)
+		)
+	contact_fields = None
+	if contact_name and frappe.db.exists("Contact", contact_name):
+		contact_fields = frappe.db.get_value(
+			"Contact",
+			contact_name,
+			[
+				"name as contact_person",
+				"full_name as contact_display",
+				"email_id as contact_email",
+				"mobile_no as contact_mobile",
+				"phone as contact_phone",
+				"designation as contact_designation",
+				"department as contact_department",
+			],
+			as_dict=True,
+		)
+
+	contact_sources = (
+		contact_fields,
+		primary_row
+		and {
+			"contact_display": primary_row.get("full_name"),
+			"contact_email": primary_row.get("email"),
+			"contact_mobile": primary_row.get("mobile_no"),
+			"contact_phone": primary_row.get("phone"),
+		},
+		deal_row
+		and {
+			"contact_display": deal_row.get("lead_name"),
+			"contact_email": deal_row.get("email"),
+			"contact_mobile": deal_row.get("mobile_no"),
+			"contact_phone": deal_row.get("phone"),
+		},
+	)
+	for source in contact_sources:
+		if not source:
+			continue
+		for fieldname, raw_val in source.items():
+			if not quotation.meta.has_field(fieldname):
+				continue
+			if (quotation.get(fieldname) or "").strip():
+				continue
+			val = raw_val.strip() if isinstance(raw_val, str) else raw_val
+			if val:
+				quotation.set(fieldname, val)
 
 
 def design_line_text(design) -> tuple[str, str]:

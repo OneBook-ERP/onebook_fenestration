@@ -87,6 +87,25 @@
 					</button>
 				</Tooltip>
 
+				<!-- Global Settings Trigger -->
+				<Tooltip text="Settings" side="right">
+					<button
+						type="button"
+						aria-label="Global Settings"
+						data-testid="rail-settings-btn"
+						:aria-current="activeModule === 'settings' ? 'page' : undefined"
+						class="mb-2.5 flex size-8 shrink-0 items-center justify-center rounded-[7px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-outline-gray-3"
+						:class="
+							activeModule === 'settings'
+								? 'bg-surface-gray-2 text-ink-gray-9'
+								: 'text-ink-gray-6 hover:bg-surface-gray-2 hover:text-ink-gray-8'
+						"
+						@click="onSettingsClick"
+					>
+						<span class="lucide-settings size-4" />
+					</button>
+				</Tooltip>
+
 				<!-- User Account Avatar -->
 				<Dropdown :options="userMenu" side="right" align="end">
 					<button
@@ -130,7 +149,9 @@
 			"
 		>
 			<div
-				class="flex h-full w-[224px] flex-col transition-[opacity,transform] duration-250 ease-[cubic-bezier(0.4,0,0.2,1)]"
+				:inert="collapsed || undefined"
+				:aria-hidden="collapsed || undefined"
+				class="flex h-full w-[224px] flex-col transition-[opacity,transform] duration-300 ease-[cubic-bezier(0.4,0,0.2,1)]"
 				:class="
 					collapsed
 						? 'pointer-events-none -translate-x-2 opacity-0'
@@ -162,7 +183,7 @@
 				</div>
 
 				<!-- Panel Navigation Body -->
-				<div class="flex-1 overflow-y-auto px-2 pb-4 pt-0.5">
+				<div class="flex-1 overflow-y-auto px-2 pb-4 pt-0.5" @click="onSidebarNavClick">
 					<Transition
 						mode="out-in"
 						enter-active-class="transition duration-150 ease-out"
@@ -172,9 +193,46 @@
 						leave-from-class="opacity-100 translate-y-0"
 						leave-to-class="opacity-0 -translate-y-1"
 					>
+						<!-- Settings -->
+						<div
+							v-if="activeModule === 'settings'"
+							key="settings"
+							class="flex flex-col gap-0.5"
+						>
+							<SidebarNavGroup
+								label="Price & calculation"
+								icon="lucide-calculator"
+								route="/settings"
+								:active="activeSettingsTab === 'price-calculation'"
+								:default-open="true"
+								:open-when-active="
+									activeSettingsTab === 'price-calculation' ||
+									activeSettingsTab === 'price-structure'
+								"
+							>
+								<SidebarItem
+									label="Price structure"
+									icon="lucide-layers-2"
+									route="/settings/price-structure"
+									:active="activeSettingsTab === 'price-structure'"
+									class="!h-[30px] !rounded-[7px]"
+								/>
+							</SidebarNavGroup>
+
+							<SidebarItem
+								v-for="item in settingsNavItems"
+								:key="item.key"
+								:label="item.label"
+								:icon="item.icon"
+								:active="item.active"
+								:route="item.route"
+								class="!h-[30px] !rounded-[7px]"
+							/>
+						</div>
+
 						<!-- Series Studio -->
 						<div
-							v-if="activeModule === 'studio'"
+							v-else-if="activeModule === 'studio'"
 							key="studio"
 							class="flex flex-col gap-0.5"
 						>
@@ -286,9 +344,9 @@
 
 <script setup lang="ts">
 import { Dropdown, SidebarItem, Tooltip, TooltipProvider, useList } from "frappe-ui";
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, h, onMounted, onUnmounted, ref, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
-import { logout } from "@/api";
+import { getInstalledApps, logout, type InstalledApp } from "@/api";
 import { type ModuleKey, PIPELINE_SIDEBAR_CONFIG } from "./sidebar/sidebarConfig";
 import SidebarNavGroup from "./sidebar/SidebarNavGroup.vue";
 import SidebarQuickSearch, { type QuickSearchItem } from "./sidebar/SidebarQuickSearch.vue";
@@ -336,6 +394,12 @@ const studioItems = [
 		icon: "lucide-wrench",
 		route: "/series-studio?tab=hardware",
 	},
+	{
+		tab: "colors",
+		label: "Fenestration Color",
+		icon: "lucide-palette",
+		route: "/series-studio?tab=colors",
+	},
 ];
 
 const studioCreateItems = [
@@ -348,9 +412,11 @@ const studioCreateItems = [
 	{ label: "New Profile", icon: "lucide-ruler", route: "/series-studio/profiles/new" },
 	{ label: "New Glass", icon: "lucide-panels-top-left", route: "/series-studio/glass/new" },
 	{ label: "New Hardware", icon: "lucide-wrench", route: "/series-studio/hardware/new" },
+	{ label: "New Color", icon: "lucide-palette", route: "/series-studio/colors/new" },
 ];
 
 const activeModule = computed<ModuleKey>(() => {
+	if (route.path.startsWith("/settings")) return "settings";
 	if (route.path.startsWith("/series-studio")) return "studio";
 	if (route.path.startsWith("/quotes")) return "quotes";
 	if (route.path.startsWith("/orders")) return "orders";
@@ -362,15 +428,39 @@ const activeModule = computed<ModuleKey>(() => {
 
 const pipelineConfig = computed(() => {
 	const key = activeModule.value;
-	if (key === "projects" || key === "studio") return null;
+	if (key === "projects" || key === "studio" || key === "settings") return null;
 	return PIPELINE_SIDEBAR_CONFIG[key];
 });
 
 const moduleTitle = computed(() => {
+	if (activeModule.value === "settings") return "Settings";
 	if (activeModule.value === "studio") return "Series Studio";
 	if (pipelineConfig.value) return pipelineConfig.value.title;
 	return "Projects";
 });
+
+const activeSettingsTab = computed(() => {
+	if (route.path.startsWith("/settings/price-structure")) return "price-structure";
+	const tab = String(route.query.tab ?? "");
+	return ["price-calculation", "glazing", "cutting"].includes(tab) ? tab : "price-calculation";
+});
+
+const settingsNavItems = computed(() => [
+	{
+		key: "glazing",
+		label: "Glazing & Bead",
+		icon: "lucide-panels-top-left",
+		route: "/settings?tab=glazing",
+		active: activeSettingsTab.value === "glazing",
+	},
+	{
+		key: "cutting",
+		label: "Cutting & Production",
+		icon: "lucide-scissors",
+		route: "/settings?tab=cutting",
+		active: activeSettingsTab.value === "cutting",
+	},
+]);
 
 const activeStudioTab = computed(() => {
 	if (route.path.startsWith("/series-studio/profiles")) return "profiles";
@@ -381,9 +471,12 @@ const activeStudioTab = computed(() => {
 	)
 		return "glass";
 	if (route.path.startsWith("/series-studio/hardware")) return "hardware";
+	if (route.path.startsWith("/series-studio/colors")) return "colors";
 	if (route.path.startsWith("/series-studio/series")) return "series";
 	const t = String(route.query.tab ?? "");
-	return ["series", "versions", "profiles", "glass", "hardware"].includes(t) ? t : "series";
+	return ["series", "versions", "profiles", "glass", "hardware", "colors"].includes(t)
+		? t
+		: "series";
 });
 const isEngineer = computed(() =>
 	props.roles.some((r) => r === "System Manager" || r === "Fenestration Engineer")
@@ -460,8 +553,25 @@ function onRailClick(m: RailModule) {
 		collapsed.value = !collapsed.value;
 		return;
 	}
-	collapsed.value = false;
-	router.push(m.route);
+	collapsed.value = typeof window !== "undefined" && window.innerWidth < 768;
+	void router.push(m.route);
+}
+
+function onSettingsClick() {
+	if (activeModule.value === "settings") {
+		collapsed.value = !collapsed.value;
+		return;
+	}
+	collapsed.value = typeof window !== "undefined" && window.innerWidth < 768;
+	void router.push("/settings");
+}
+
+function onSidebarNavClick(e: MouseEvent) {
+	if (typeof window === "undefined" || window.innerWidth >= 768) return;
+	const target = e.target as HTMLElement | null;
+	if (target?.closest("a, [aria-current]")) {
+		collapsed.value = true;
+	}
 }
 
 const projects = useList<RecentProject>({
@@ -472,16 +582,94 @@ const projects = useList<RecentProject>({
 });
 const recent = computed(() => (projects.data ?? []).slice(0, 5));
 
+const installedApps = ref<InstalledApp[]>([]);
+
+async function loadInstalledApps() {
+	try {
+		if (typeof getInstalledApps !== "function") return;
+		const rows = await getInstalledApps();
+		installedApps.value = Array.isArray(rows) ? rows : [];
+	} catch {
+		installedApps.value = [];
+	}
+}
+
+function isSafeAppRoute(appRoute: unknown): appRoute is string {
+	if (typeof appRoute !== "string") return false;
+	const trimmed = appRoute.trim();
+	return trimmed.startsWith("/") && !trimmed.startsWith("//") && !trimmed.startsWith("/\\");
+}
+
+function safeLogoUrl(logo: unknown): string | null {
+	if (typeof logo !== "string") return null;
+	const trimmed = logo.trim();
+	if (!trimmed) return null;
+	if (isSafeAppRoute(trimmed)) return trimmed;
+	try {
+		const parsed = new URL(trimmed);
+		return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : null;
+	} catch {
+		return null;
+	}
+}
+
+const appMenuOptions = computed(() => {
+	const list: InstalledApp[] = [
+		{
+			name: "frappe",
+			logo: "/assets/frappe/images/framework.png",
+			title: "Desk",
+			route: "/desk",
+		},
+		...installedApps.value.filter(
+			(app) =>
+				app &&
+				app.name &&
+				app.name !== "onebook_fenestration" &&
+				app.name !== "frappe" &&
+				isSafeAppRoute(app.route) &&
+				app.route.trim() !== "/desk"
+		),
+	];
+	return list.map((app) => {
+		const safeLogo = safeLogoUrl(app.logo);
+		const safeRoute = app.route.trim();
+		return {
+			label: app.title || app.name,
+			onClick: () => {
+				window.location.href = safeRoute;
+			},
+			...(safeLogo
+				? {
+						slots: {
+							prefix: () =>
+								h("img", {
+									class: "size-4 shrink-0 rounded-[3px] object-contain",
+									src: safeLogo,
+									alt: "",
+								}),
+						},
+				  }
+				: { icon: "lucide-app-window" }),
+		};
+	});
+});
+
 const moduleMenu = computed(() => {
-	const items = railModules.value.map((m) => ({
+	const items: Array<Record<string, any>> = railModules.value.map((m) => ({
 		label: m.label,
 		icon: m.icon,
 		onClick: () => router.push(m.route),
 	}));
 	items.push({
-		label: "Open Desk",
-		icon: "lucide-layout-dashboard",
-		onClick: () => (window.location.href = "/app"),
+		label: "Settings",
+		icon: "lucide-settings",
+		onClick: () => router.push("/settings"),
+	});
+	items.push({
+		label: "Apps",
+		icon: "lucide-layout-grid",
+		submenu: appMenuOptions.value,
 	});
 	return items;
 });
@@ -541,14 +729,40 @@ const searchItems = computed<QuickSearchItem[]>(() => {
 			}))
 		);
 	}
+	items.push(
+		{
+			label: "Global Settings — Price & calculation",
+			group: "Settings",
+			icon: "lucide-calculator",
+			route: "/settings",
+		},
+		{
+			label: "Price Structure",
+			group: "Settings",
+			icon: "lucide-layers-2",
+			route: "/settings/price-structure",
+		},
+		{
+			label: "Glazing & Bead",
+			group: "Settings",
+			icon: "lucide-panels-top-left",
+			route: "/settings?tab=glazing",
+		},
+		{
+			label: "Cutting & Production",
+			group: "Settings",
+			icon: "lucide-scissors",
+			route: "/settings?tab=cutting",
+		}
+	);
 	return items;
 });
 
-const userMenu = [
+const userMenu = computed(() => [
 	{
-		label: "Open Desk",
-		icon: "lucide-layout-dashboard",
-		onClick: () => (window.location.href = "/app"),
+		label: "Apps",
+		icon: "lucide-layout-grid",
+		submenu: appMenuOptions.value,
 	},
 	{
 		label: "Log out",
@@ -558,7 +772,7 @@ const userMenu = [
 			window.location.href = "/login";
 		},
 	},
-];
+]);
 
 watch(
 	() => route.fullPath,
@@ -581,6 +795,9 @@ function handleKeydown(e: KeyboardEvent) {
 	}
 }
 
-onMounted(() => window.addEventListener("keydown", handleKeydown));
+onMounted(() => {
+	window.addEventListener("keydown", handleKeydown);
+	void loadInstalledApps();
+});
 onUnmounted(() => window.removeEventListener("keydown", handleKeydown));
 </script>

@@ -34,6 +34,7 @@ def build_pricing_input(
 	finish: str,
 	price_structure: str,
 	price_list: str | None = None,
+	heads: tuple | None = None,
 ) -> PricingInput:
 	price_list = price_list or frappe.db.get_single_value("Fenestration Settings", "cost_price_list")
 	profile_items, glass_items, missing = _linked_items(result)
@@ -49,7 +50,7 @@ def build_pricing_input(
 		prices = {}
 		missing = [NO_PRICE_LIST]
 	return PricingInput(
-		heads=to_cost_heads(price_structure),
+		heads=heads if heads is not None else to_cost_heads(price_structure),
 		profile_rates={code: prices.get(item, 0) for code, item in profile_items.items()},
 		item_rates={code: prices.get(code, 0) for code in bom_codes},
 		glass_rates={code: prices.get(item, 0) for code, item in glass_items.items()},

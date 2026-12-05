@@ -82,17 +82,17 @@ let openRaf = 0;
 let yaw = props.side === "outside" ? Math.PI - 0.42 : -0.42;
 let pitch = 0.16;
 let zoom = 1;
-let panX = 0;
-let panY = 0;
+let targetX = 0;
+let targetY = 0;
+let targetZ = 0;
 let camAnim: { raf: number } | null = null;
 let drag: {
 	mode: "orbit" | "pan";
+	pointerId: number;
 	x: number;
 	y: number;
-	yaw: number;
-	pitch: number;
-	panX: number;
-	panY: number;
+	downX: number;
+	downY: number;
 	moved: boolean;
 } | null = null;
 const isDragging = ref(false);
@@ -240,31 +240,38 @@ function animateCam(
 	targetPitch = pitch,
 	targetZoom = zoom,
 	durMs = 380,
-	targetPanX = panX,
-	targetPanY = panY
+	nextTargetX = targetX,
+	nextTargetY = targetY,
+	nextTargetZ = targetZ
 ) {
 	cancelCamAnim();
-	if (typeof requestAnimationFrame !== "function") {
+	if (durMs <= 0 || typeof requestAnimationFrame !== "function") {
 		yaw = targetYaw;
 		pitch = targetPitch;
 		zoom = targetZoom;
-		panX = targetPanX;
-		panY = targetPanY;
+		targetX = nextTargetX;
+		targetY = nextTargetY;
+		targetZ = nextTargetZ;
 		draw3D();
 		return;
 	}
 	const sYaw = yaw;
 	const sPitch = pitch;
 	const sZoom = zoom;
-	const sPanX = panX;
-	const sPanY = panY;
+	const sTX = targetX;
+	const sTY = targetY;
+	const sTZ = targetZ;
 	let dYaw = targetYaw - sYaw;
 	while (dYaw > Math.PI) dYaw -= Math.PI * 2;
 	while (dYaw < -Math.PI) dYaw += Math.PI * 2;
+	if (Math.abs(Math.abs(dYaw) - Math.PI) < 0.01) {
+		dYaw = targetYaw > 0.5 ? Math.PI : -Math.PI;
+	}
 	const dPitch = targetPitch - sPitch;
 	const dZoom = targetZoom - sZoom;
-	const dPanX = targetPanX - sPanX;
-	const dPanY = targetPanY - sPanY;
+	const dTX = nextTargetX - sTX;
+	const dTY = nextTargetY - sTY;
+	const dTZ = nextTargetZ - sTZ;
 	const t0 = performance.now();
 	const anim = { raf: 0 };
 	camAnim = anim;
@@ -275,8 +282,9 @@ function animateCam(
 		yaw = sYaw + dYaw * e;
 		pitch = sPitch + dPitch * e;
 		zoom = sZoom + dZoom * e;
-		panX = sPanX + dPanX * e;
-		panY = sPanY + dPanY * e;
+		targetX = sTX + dTX * e;
+		targetY = sTY + dTY * e;
+		targetZ = sTZ + dTZ * e;
 		draw3D();
 		if (t < 1) anim.raf = requestAnimationFrame(step);
 		else camAnim = null;
@@ -284,13 +292,32 @@ function animateCam(
 	anim.raf = requestAnimationFrame(step);
 }
 
-let skipNextSideWatch = false;
+let drawRaf = 0;
+function scheduleDraw() {
+	if (typeof requestAnimationFrame !== "function") {
+		draw3D();
+		return;
+	}
+	if (drawRaf) return;
+	drawRaf = requestAnimationFrame(() => {
+		drawRaf = 0;
+		draw3D();
+	});
+}
+
+let pendingSideEmit: "inside" | "outside" | null = null;
+function emitSide(nextSide: "inside" | "outside") {
+	pendingSideEmit = nextSide;
+	emit("update:side", nextSide);
+	queueMicrotask(() => {
+		if (pendingSideEmit === nextSide) pendingSideEmit = null;
+	});
+}
 function resetCam() {
 	if (props.side !== "inside") {
-		skipNextSideWatch = true;
-		emit("update:side", "inside");
+		emitSide("inside");
 	}
-	animateCam(0, 0, 1, 360, 0, 0);
+	animateCam(0, 0, 1, 360, 0, 0, 0);
 }
 
 defineExpose({ resetCam });
@@ -366,9 +393,9 @@ function draw3D() {
 		-cy * sp,
 		cy * cp,
 		0,
-		panX,
-		panY,
-		-camDist,
+		-(cy * targetX + sy * targetZ),
+		-(sy * sp * targetX + cp * targetY - cy * sp * targetZ),
+		-camDist - (-sy * cp * targetX + sp * targetY + cy * cp * targetZ),
 		1,
 	]);
 	const nmat = new Float32Array([
@@ -1737,6 +1764,7 @@ function ptInPoly(px: number, py: number, pts: [number, number][]): boolean {
 }
 
 function onPointerDown(e: PointerEvent) {
+	if (e.button > 2 || drag) return;
 	cancelCamAnim();
 	const isPan =
 		e.button === 1 ||
@@ -1744,22 +1772,23 @@ function onPointerDown(e: PointerEvent) {
 		(e.button === 0 && (e.shiftKey || e.ctrlKey || e.metaKey));
 	drag = {
 		mode: isPan ? "pan" : "orbit",
+		pointerId: e.pointerId,
 		x: e.clientX,
 		y: e.clientY,
-		yaw,
-		pitch,
-		panX,
-		panY,
+		downX: e.clientX,
+		downY: e.clientY,
 		moved: false,
 	};
 	isDragging.value = true;
 }
 
 function onPointerMove(e: PointerEvent) {
-	if (!drag) return;
+	if (!drag || e.pointerId !== drag.pointerId) return;
 	const dx = e.clientX - drag.x;
 	const dy = e.clientY - drag.y;
-	if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+	drag.x = e.clientX;
+	drag.y = e.clientY;
+	if (!drag.moved && Math.hypot(e.clientX - drag.downX, e.clientY - drag.downY) < 4) return;
 	drag.moved = true;
 	if (drag.mode === "pan") {
 		const cw = stageEl.value?.clientWidth || 800;
@@ -1771,27 +1800,36 @@ function onPointerMove(e: PointerEvent) {
 		const tX = tY * aspect;
 		const camDist = Math.max((H + 340) / (2 * tY), (W + 360) / (2 * tX)) / zoom;
 		const mmPerPx = (2 * camDist * tY) / Math.max(1, ch);
-		panX = drag.panX + dx * mmPerPx;
-		panY = drag.panY - dy * mmPerPx;
-		draw3D();
+		const cy = Math.cos(yaw);
+		const sy = Math.sin(yaw);
+		const cp = Math.cos(pitch);
+		const sp = Math.sin(pitch);
+		targetX -= cy * dx * mmPerPx - sy * sp * dy * mmPerPx;
+		targetY += cp * dy * mmPerPx;
+		targetZ -= sy * dx * mmPerPx + cy * sp * dy * mmPerPx;
+		scheduleDraw();
 		return;
 	}
-	yaw = drag.yaw - dx * 0.008;
-	pitch = Math.max(-1.05, Math.min(1.05, drag.pitch + dy * 0.006));
+	yaw += dx * 0.008;
+	pitch = Math.max(-1.05, Math.min(1.05, pitch + dy * 0.006));
 	const nextSide: "inside" | "outside" = Math.cos(yaw) < 0 ? "outside" : "inside";
-	if (nextSide !== props.side) emit("update:side", nextSide);
-	draw3D();
+	if (nextSide !== props.side) {
+		emitSide(nextSide);
+	}
+	scheduleDraw();
 }
 
 function onPointerUp(e: PointerEvent) {
-	if (!drag) return;
+	if (!drag || e.pointerId !== drag.pointerId) return;
 	const d = drag;
 	drag = null;
 	isDragging.value = false;
-	if (!d.moved && cv3d.value) {
+	if (e.type !== "pointercancel" && !d.moved && cv3d.value) {
 		const r = cv3d.value.getBoundingClientRect();
-		const hx = e.clientX - r.left;
-		const hy = e.clientY - r.top;
+		const scaleX = r.width ? lastStageSize.w / r.width : 1;
+		const scaleY = r.height ? lastStageSize.h / r.height : 1;
+		const hx = (e.clientX - r.left) * scaleX;
+		const hy = (e.clientY - r.top) * scaleY;
 		let hit: HitRegion | null = null;
 		for (let i = hitRegions.length - 1; i >= 0; i--) {
 			if (ptInPoly(hx, hy, hitRegions[i].pts)) {
@@ -1811,14 +1849,22 @@ function onWheel(e: WheelEvent) {
 	draw3D();
 }
 
+function onWindowBlur() {
+	drag = null;
+	isDragging.value = false;
+}
+
 watch(
 	() => props.side,
 	(nextSide) => {
-		if (skipNextSideWatch) {
-			skipNextSideWatch = false;
+		if (pendingSideEmit === nextSide) {
+			pendingSideEmit = null;
 			return;
 		}
-		animateCam(nextSide === "outside" ? Math.PI : 0, 0, zoom, 380);
+		pendingSideEmit = null;
+		drag = null;
+		isDragging.value = false;
+		animateCam(nextSide === "outside" ? Math.PI : 0, 0, zoom, 380, 0, 0, 0);
 	}
 );
 
@@ -1864,6 +1910,8 @@ watch(
 onMounted(() => {
 	window.addEventListener("pointermove", onPointerMove);
 	window.addEventListener("pointerup", onPointerUp);
+	window.addEventListener("pointercancel", onPointerUp);
+	window.addEventListener("blur", onWindowBlur);
 	if (stageEl.value && typeof ResizeObserver !== "undefined") {
 		resizeObserver = new ResizeObserver(() => draw3D());
 		resizeObserver.observe(stageEl.value);
@@ -1873,10 +1921,13 @@ onMounted(() => {
 
 onUnmounted(() => {
 	cancelCamAnim();
+	if (drawRaf) cancelAnimationFrame(drawRaf);
 	if (openRaf) cancelAnimationFrame(openRaf);
 	resizeObserver?.disconnect();
 	window.removeEventListener("pointermove", onPointerMove);
 	window.removeEventListener("pointerup", onPointerUp);
+	window.removeEventListener("pointercancel", onPointerUp);
+	window.removeEventListener("blur", onWindowBlur);
 	glCtx = null;
 });
 </script>
@@ -1892,7 +1943,7 @@ onUnmounted(() => {
 	>
 		<canvas
 			ref="cv3d"
-			class="absolute inset-0 block h-full w-full"
+			class="absolute inset-0 block h-full w-full touch-none"
 			:class="isDragging ? 'cursor-grabbing' : 'cursor-grab'"
 			@pointerdown="onPointerDown"
 			@wheel="onWheel"

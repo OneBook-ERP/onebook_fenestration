@@ -499,10 +499,22 @@ class TestQuotation(IntegrationTestCase):
 	def test_fresh_quote_is_not_stale(self):
 		project, designs = self.stale_quote(transport=500)
 		stale = quote_status(project.name)["stale"]
-		self.assertEqual(stale, {"changed": [], "added": [], "removed": [], "transport_changed": False})
+		self.assertEqual(
+			stale,
+			{"changed": [], "added": [], "removed": [], "transport_changed": False, "order_changed": False},
+		)
 		self.assertFalse(quote_status(project.name)["is_stale"])
 		line = frappe.get_all("Quotation Item", {"fen_window_design": designs[0].name}, "fen_design_hash")
 		self.assertEqual(len(line[0].fen_design_hash), 16)
+
+	def test_reordered_designs_marks_quote_stale(self):
+		from onebook_fenestration.api.project import save_design_order
+
+		project, designs = self.stale_quote()
+		save_design_order(project.name, [designs[1].name, designs[0].name])
+		status = quote_status(project.name)
+		self.assertTrue(status["stale"]["order_changed"])
+		self.assertTrue(status["is_stale"])
 
 	def test_no_quotation_has_no_stale_info(self):
 		project, _designs = self.make_quote_project()
@@ -572,3 +584,59 @@ class TestQuotation(IntegrationTestCase):
 		stamp = json.loads(frappe.db.get_value("Window Design", self.designs[0].name, "pricing_json"))
 		self.assertIn("T", stamp["priced_on"])
 		datetime.fromisoformat(stamp["priced_on"])
+
+	def test_deal_backed_quotation_uses_crm_deal_without_customer_and_uses_lead_name_fallback(self):
+		if not frappe.db.exists("DocType", "CRM Deal"):
+			self.skipTest("Frappe CRM is not installed on this site")
+		lead = frappe.get_doc(
+			{
+				"doctype": "CRM Lead",
+				"first_name": "Meera",
+				"lead_name": "Miss Meera",
+				"status": "New",
+				"priority": "Medium",
+			}
+		).insert(ignore_permissions=True, ignore_mandatory=True)
+		deal = frappe.get_doc(
+			{
+				"doctype": "CRM Deal",
+				"lead": lead.name,
+				"lead_name": "Miss Meera",
+				"deal_owner": "Administrator",
+			}
+		).insert(ignore_permissions=True, ignore_mandatory=True)
+		project, _designs = self.make_quote_project(customer=None, refs=("W01",))
+		project.db_set("crm_deal", deal.name)
+
+		pre_status = quote_status(project.name)
+		self.assertIsNone(pre_status["quotation"])
+		self.assertEqual(pre_status["deal_display_name"], "Miss Meera")
+		self.assertEqual(pre_status["deal_lead_name"], "Miss Meera")
+
+		q_name = make_quotation(project.name)
+		quotation = frappe.get_doc("Quotation", q_name)
+		self.assertEqual(quotation.quotation_to, "CRM Deal")
+		self.assertEqual(quotation.party_name, deal.name)
+		self.assertEqual(quotation.customer_name, "Miss Meera")
+		self.assertEqual(quotation.fen_deal_name, "Miss Meera")
+
+		post_status = quote_status(project.name)
+		self.assertEqual(post_status["quotation"], q_name)
+		self.assertEqual(post_status["deal_display_name"], "Miss Meera")
+		self.assertEqual(quotation.contact_display, "Miss Meera")
+
+		quotation.submit()
+		quotation.reload()
+		self.assertEqual(quotation.customer_name, "Miss Meera")
+		self.assertEqual(quotation.get_title(), "Miss Meera")
+
+		from unittest.mock import patch
+		from onebook_fenestration.fenestration.pipeline import make_sales_order_from_project
+
+		with patch(
+			"crm.fcrm.doctype.erpnext_crm_settings.erpnext_crm_settings.check_customer_for_deal",
+			return_value=None,
+		):
+			so_res = make_sales_order_from_project(project.name)
+			self.assertFalse(so_res["ok"])
+			self.assertIn("Customer", so_res["message"])

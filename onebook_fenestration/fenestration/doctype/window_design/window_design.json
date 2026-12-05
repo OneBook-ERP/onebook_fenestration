@@ -6,6 +6,7 @@
  "field_order": [
   "project",
   "design_ref",
+  "design_order",
   "design_name",
   "qty",
   "floor",
@@ -45,6 +46,12 @@
    "label": "Design Ref",
    "reqd": 1,
    "in_list_view": 1
+  },
+  {
+   "fieldname": "design_order",
+   "fieldtype": "Int",
+   "label": "Design Order",
+   "default": "0"
   },
   {
    "fieldname": "design_name",

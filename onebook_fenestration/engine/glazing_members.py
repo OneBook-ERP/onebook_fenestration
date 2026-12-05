@@ -254,7 +254,7 @@ def _override_pane_members(
 		bead_depth = float(snapshot.constants.get("bead_depth", 0.0))
 		bt_len, lr_len = opening_w, opening_h - 2 * bead_depth
 	else:
-		angles = (45, 45)
+		angles = (45, 135)
 		bt_len, lr_len = opening_w, opening_h
 	return [
 		CutMember(

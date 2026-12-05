@@ -2,7 +2,7 @@
 
 import frappe
 from frappe import _
-from frappe.utils import add_days, flt, nowdate
+from frappe.utils import add_days, cint, flt, nowdate
 
 
 def project_overview() -> dict:
@@ -116,8 +116,15 @@ def make_sales_order_from_project(project: str) -> dict:
 		return {"ok": False, "message": _("Quotation {0} is cancelled.").format(quotation_name)}
 
 	from erpnext.selling.doctype.quotation.quotation import make_sales_order
+	from onebook_fenestration.crm.quotation import ensure_sales_order_customer
 
+	quotation_doc = frappe.get_doc("Quotation", quotation_name)
 	so = make_sales_order(quotation_name)
+	if not ensure_sales_order_customer(so, quotation_doc, throw=False):
+		return {
+			"ok": False,
+			"message": _("Link or convert a Customer on the Deal before creating a Sales Order."),
+		}
 	so.fen_project = project
 	if so.meta.has_field("fen_partner_type") and not so.get("fen_partner_type"):
 		partner_type = frappe.db.get_value("Fenestration Project", project, "fen_partner_type")
@@ -136,11 +143,14 @@ def _permitted_projects(project: str | None = None) -> list[dict]:
 		"project_title",
 		"customer",
 		"site_address",
+		"transport_charges",
+		"terms",
 		"default_series_version",
 		"quotation",
 		"modified",
 	]
 	for opt_field in (
+		"crm_deal",
 		"fen_partner_type",
 		"fen_shared_with_hilux",
 		"fen_shared_on",
@@ -150,13 +160,28 @@ def _permitted_projects(project: str | None = None) -> list[dict]:
 	):
 		if frappe.db.has_column("Fenestration Project", opt_field):
 			fields.append(opt_field)
-	return frappe.get_list(
+	rows = frappe.get_list(
 		"Fenestration Project",
 		filters=filters,
 		fields=fields,
 		order_by="modified desc",
 		limit_page_length=200,
 	)
+	deal_names = list({r.get("crm_deal") for r in rows if r.get("crm_deal")})
+	if deal_names and frappe.db.exists("DocType", "CRM Deal"):
+		deal_rows = frappe.get_all(
+			"CRM Deal",
+			filters={"name": ["in", deal_names]},
+			fields=["name", "organization", "lead_name"],
+		)
+		deal_titles = {
+			d["name"]: d.get("organization") or d.get("lead_name") or d["name"] for d in deal_rows
+		}
+		for r in rows:
+			dname = r.get("crm_deal")
+			if dname:
+				r["crm_deal_title"] = deal_titles.get(dname, dname)
+	return rows
 
 
 def _quotes_pipeline(project_map: dict[str, dict]) -> dict:
@@ -207,7 +232,7 @@ def _quotes_pipeline(project_map: dict[str, dict]) -> dict:
 			{
 				**r,
 				"project_title": proj.get("project_title") or r["fen_project"],
-				"customer": r["customer_name"] or r["party_name"] or proj.get("customer") or "",
+				"customer": r["customer_name"] or proj.get("crm_deal_title") or r["party_name"] or proj.get("customer") or "",
 				"amount": round(val, 2),
 				"design_count": ds["design_count"],
 				"window_qty": ds["window_qty"],
@@ -499,7 +524,7 @@ def _reports_pipeline(project_map: dict[str, dict]) -> dict:
 			{
 				"name": p["name"],
 				"project_title": p["project_title"] or p["name"],
-				"customer": p["customer"] or "",
+				"customer": p["customer"] or p.get("crm_deal_title") or "",
 				"quotation": p.get("quotation") or "",
 				"stage": stage,
 				"design_count": ds["design_count"],
@@ -693,12 +718,44 @@ def _derive_project_stage(design_count: int, quote_stage: str | None) -> str:
 def quotation_details(quotation_name: str) -> dict:
 	"""Return read-only Quotation header, line items, and tax breakdown for in-app viewing."""
 	frappe.has_permission("Quotation", "read", quotation_name, throw=True)
+	import re as _re
+
 	q = frappe.get_doc("Quotation", quotation_name)
+	fen_project = q.get("fen_project") or ""
+	address_display = q.address_display or ""
+	has_visible_addr = bool(_re.sub(r"<[^>]+>|&nbsp;", "", address_display).strip())
+	if not has_visible_addr:
+		ship_addr = q.get("shipping_address") or ""
+		if _re.sub(r"<[^>]+>|&nbsp;", "", ship_addr).strip():
+			address_display = ship_addr
+		elif fen_project:
+			site_addr = frappe.db.get_value("Fenestration Project", fen_project, "site_address") or ""
+			address_display = site_addr.strip()
+		else:
+			address_display = ""
+	grand_total = round(flt(q.grand_total), 2)
+	disable_rt = cint(q.get("disable_rounded_total"))
+	raw_rt = q.rounded_total
+	raw_adj = q.rounding_adjustment
+	if raw_rt is None or disable_rt or (flt(raw_rt) == 0 and flt(q.grand_total) != 0 and flt(raw_adj) == 0):
+		rounded_total = grand_total
+		rounding_adjustment = 0.0
+	else:
+		rounded_total = round(flt(raw_rt), 2)
+		rounding_adjustment = round(flt((rounded_total - grand_total) if raw_adj is None else raw_adj), 2)
+	party_label = (q.customer_name or "").strip()
+	if not party_label and q.get("quotation_to") == "CRM Deal" and q.get("party_name"):
+		from onebook_fenestration.crm.quotation import get_deal_display_details
+
+		party_label = get_deal_display_details(q.party_name).get("deal_display_name") or ""
 	return {
 		"name": q.name,
-		"fen_project": q.get("fen_project") or "",
-		"customer_name": q.customer_name or q.party_name or "",
-		"address_display": q.address_display or "",
+		"fen_project": fen_project,
+		"quotation_to": q.get("quotation_to") or "Customer",
+		"party_name": q.party_name or "",
+		"crm_deal": q.get("crm_deal") or "",
+		"customer_name": party_label or q.party_name or "",
+		"address_display": address_display,
 		"contact_display": q.contact_display or "",
 		"contact_mobile": q.contact_mobile or "",
 		"contact_email": q.contact_email or "",
@@ -709,8 +766,9 @@ def quotation_details(quotation_name: str) -> dict:
 		"currency": q.currency or "INR",
 		"net_total": round(flt(q.net_total), 2),
 		"total_taxes_and_charges": round(flt(q.total_taxes_and_charges), 2),
-		"grand_total": round(flt(q.grand_total), 2),
-		"rounded_total": round(flt(q.rounded_total or q.grand_total), 2),
+		"grand_total": grand_total,
+		"rounding_adjustment": rounding_adjustment,
+		"rounded_total": rounded_total,
 		"in_words": q.in_words or "",
 		"tc_name": q.tc_name or "",
 		"terms": q.terms or "",

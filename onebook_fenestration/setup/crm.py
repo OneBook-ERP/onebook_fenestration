@@ -96,27 +96,197 @@ def _backfill_priority_rank(doctype: str) -> None:
 	).run()
 
 
+def _field_name(entry) -> str | None:
+	return entry.get("fieldname") if isinstance(entry, dict) else entry
+
+
+def _iter_sections(layout):
+	for node in layout:
+		if not isinstance(node, dict):
+			continue
+		if isinstance(node.get("sections"), list):
+			yield from _iter_sections(node["sections"])
+		else:
+			yield node
+
+
 def _iter_columns(layout):
-	for section in layout:
+	for section in _iter_sections(layout):
 		yield from section.get("columns", [])
-		for nested in section.get("sections", []):
-			yield from nested.get("columns", [])
 
 
 def _find_target_column(layout, prefer_field: str = "status"):
 	for col in _iter_columns(layout):
-		fields = [f.get("fieldname") if isinstance(f, dict) else f for f in (col.get("fields") or [])]
+		fields = [_field_name(f) for f in (col.get("fields") or [])]
 		if prefer_field in fields:
 			return col
-	for section in layout:
+	for section in _iter_sections(layout):
 		if section.get("hidden"):
 			continue
 		if section.get("columns"):
 			return section["columns"][0]
-		for nested in section.get("sections", []):
-			if not nested.get("hidden") and nested.get("columns"):
-				return nested["columns"][0]
 	return None
+
+
+def _find_section(layout, section_name: str):
+	for section in _iter_sections(layout):
+		if section.get("name") == section_name:
+			return section
+	return None
+
+
+def _find_section_column_with_field(layout, section_name: str, fieldname: str):
+	section = _find_section(layout, section_name)
+	if not section:
+		return None
+	for col in section.get("columns") or []:
+		fields = [_field_name(f) for f in (col.get("fields") or [])]
+		if fieldname in fields:
+			return col
+	return None
+
+
+def _remove_field_from_default_sections(
+	layout: list,
+	fieldname: str,
+	default_sections: tuple[str, ...],
+	ignored_sections: tuple[str, ...] = (),
+) -> tuple[bool, bool]:
+	"""Remove `fieldname` from quick-entry footer/default sections; report outside presence."""
+	any_present_outside_ignored = False
+	removed_from_default = False
+	for section in _iter_sections(layout):
+		sec_name = section.get("name")
+		for col in section.get("columns") or []:
+			col_fields = col.get("fields") or []
+			col_names = [_field_name(f) for f in col_fields]
+			if fieldname not in col_names:
+				continue
+			if sec_name in default_sections or "status" in col_names:
+				col["fields"] = [f for f in col_fields if _field_name(f) != fieldname]
+				removed_from_default = True
+			elif sec_name not in ignored_sections:
+				any_present_outside_ignored = True
+	return any_present_outside_ignored, removed_from_default
+
+
+def _insert_field_in_column(col: dict, fieldname: str, after_field: str | None = None, at_end: bool = True) -> bool:
+	fields = col.setdefault("fields", [])
+	names = [_field_name(f) for f in fields]
+	if fieldname in names:
+		return False
+	if after_field and after_field in names:
+		fields.insert(names.index(after_field) + 1, fieldname)
+	elif at_end:
+		fields.append(fieldname)
+	else:
+		fields.insert(0, fieldname)
+	return True
+
+
+def _place_field_in_section(
+	layout: list,
+	fieldname: str,
+	target_section: str,
+	after_field: str | None = None,
+	fallback_col_index: int = 0,
+	default_sections: tuple[str, ...] = (),
+	ignored_sections: tuple[str, ...] = (),
+	respect_custom_placement: bool = True,
+) -> bool:
+	"""Move or insert `fieldname` into `target_section` (after `after_field`), cleaning defaults."""
+	section = _find_section(layout, target_section)
+	if not section or not isinstance(section.get("columns"), list) or not section["columns"]:
+		return False
+
+	target_col = _find_section_column_with_field(layout, target_section, after_field) if after_field else None
+	if not target_col:
+		cols = section["columns"]
+		raw_idx = fallback_col_index if fallback_col_index >= 0 else len(cols) + fallback_col_index
+		idx = max(0, min(len(cols) - 1, raw_idx))
+		target_col = cols[idx]
+
+	sec_fields = [_field_name(f) for col in section["columns"] for f in (col.get("fields") or [])]
+	already_in_section = fieldname in sec_fields
+	any_outside, removed_from_default = _remove_field_from_default_sections(
+		layout, fieldname, default_sections, ignored_sections=ignored_sections
+	)
+
+	if already_in_section:
+		return removed_from_default
+	if respect_custom_placement and any_outside and not removed_from_default:
+		return False
+
+	inserted = _insert_field_in_column(target_col, fieldname, after_field=after_field, at_end=True)
+	return inserted or removed_from_default
+
+
+def _place_priority_in_lead_quick_entry(layout: list) -> bool:
+	"""Place Priority in organization_section column 3 (after industry) on CRM Lead-Quick Entry."""
+	return _place_field_in_section(
+		layout,
+		"priority",
+		target_section="organization_section",
+		after_field="industry",
+		fallback_col_index=-1,
+		default_sections=("lead_section",),
+	)
+
+
+def _place_partner_type_in_lead_quick_entry(layout: list) -> bool:
+	"""Place Partner Type in organization_section column 1 (after territory) on CRM Lead-Quick Entry."""
+	return _place_field_in_section(
+		layout,
+		"fen_partner_type",
+		target_section="organization_section",
+		after_field="territory",
+		fallback_col_index=0,
+		default_sections=("lead_section",),
+	)
+
+
+def _place_fields_in_deal_quick_entry(layout: list) -> bool:
+	"""Place Priority and Partner Type inside Organization Details (and existing-org toggle section) on CRM Deal-Quick Entry."""
+	changed = False
+	# Primary details section (visible by default when creating a Deal): match Lead layout 1:1
+	changed |= _place_field_in_section(
+		layout,
+		"fen_partner_type",
+		target_section="organization_details_section",
+		after_field="territory",
+		fallback_col_index=0,
+		default_sections=("deal_section",),
+		ignored_sections=("organization_section",),
+	)
+	changed |= _place_field_in_section(
+		layout,
+		"priority",
+		target_section="organization_details_section",
+		after_field="industry",
+		fallback_col_index=-1,
+		default_sections=("deal_section",),
+		ignored_sections=("organization_section",),
+	)
+	# Also expose both inside organization_section when "Choose Existing Organization" hides organization_details_section
+	changed |= _place_field_in_section(
+		layout,
+		"fen_partner_type",
+		target_section="organization_section",
+		after_field="organization",
+		fallback_col_index=0,
+		default_sections=("deal_section",),
+		ignored_sections=("organization_details_section",),
+	)
+	changed |= _place_field_in_section(
+		layout,
+		"priority",
+		target_section="organization_section",
+		after_field=None,
+		fallback_col_index=1,
+		default_sections=("deal_section",),
+		ignored_sections=("organization_details_section",),
+	)
+	return bool(changed)
 
 
 def _ensure_priority_in_layouts() -> None:
@@ -131,8 +301,20 @@ def _ensure_priority_in_layouts() -> None:
 		except (TypeError, ValueError):
 			continue
 
+		if name == "CRM Lead-Quick Entry":
+			if _place_priority_in_lead_quick_entry(layout):
+				doc.layout = json.dumps(layout)
+				doc.save(ignore_permissions=True)
+			continue
+
+		if name == "CRM Deal-Quick Entry":
+			if _place_fields_in_deal_quick_entry(layout):
+				doc.layout = json.dumps(layout)
+				doc.save(ignore_permissions=True)
+			continue
+
 		present = {
-			f.get("fieldname") if isinstance(f, dict) else f
+			_field_name(f)
 			for col in _iter_columns(layout)
 			for f in (col.get("fields") or [])
 		}
@@ -152,41 +334,57 @@ def _ensure_priority_in_layouts() -> None:
 
 
 def _append_field_to_layout_section(nodes: list, section_name: str, fieldname: str) -> bool:
-	for node in nodes:
-		if not isinstance(node, dict):
-			continue
-		if node.get("name") == section_name and isinstance(node.get("columns"), list) and node["columns"]:
-			fields = node["columns"][0].setdefault("fields", [])
-			if fieldname not in fields:
-				fields.append(fieldname)
-				return True
-		if isinstance(node.get("sections"), list):
-			if _append_field_to_layout_section(node["sections"], section_name, fieldname):
-				return True
+	for section in _iter_sections(nodes):
+		if section.get("name") == section_name and isinstance(section.get("columns"), list) and section["columns"]:
+			return _insert_field_in_column(section["columns"][0], fieldname, at_end=True)
 	return False
 
 
 def _ensure_partner_type_in_layouts() -> None:
 	if not frappe.db.exists("DocType", "CRM Fields Layout"):
 		return
+	if frappe.db.exists("CRM Fields Layout", "CRM Lead-Quick Entry"):
+		doc = frappe.get_doc("CRM Fields Layout", "CRM Lead-Quick Entry")
+		try:
+			parsed = json.loads(doc.layout or "[]")
+		except (TypeError, ValueError):
+			parsed = None
+		if isinstance(parsed, list) and _place_partner_type_in_lead_quick_entry(parsed):
+			doc.layout = json.dumps(parsed)
+			doc.save(ignore_permissions=True)
+
+	if frappe.db.exists("CRM Fields Layout", "CRM Deal-Quick Entry"):
+		doc = frappe.get_doc("CRM Fields Layout", "CRM Deal-Quick Entry")
+		try:
+			parsed = json.loads(doc.layout or "[]")
+		except (TypeError, ValueError):
+			parsed = None
+		if isinstance(parsed, list) and _place_fields_in_deal_quick_entry(parsed):
+			doc.layout = json.dumps(parsed)
+			doc.save(ignore_permissions=True)
+
 	targets = (
-		("CRM Deal-Quick Entry", "deal_section"),
+		("CRM Lead-Side Panel", "details_section"),
 		("CRM Lead-Data Fields", "details_section"),
+		("CRM Deal-Side Panel", "organization_section"),
+		("CRM Deal-Data Fields", "details_section"),
 	)
 	for layout_name, section_name in targets:
 		if not frappe.db.exists("CRM Fields Layout", layout_name):
 			continue
-		raw = frappe.db.get_value("CRM Fields Layout", layout_name, "layout")
-		if not raw or "fen_partner_type" in raw:
-			continue
+		doc = frappe.get_doc("CRM Fields Layout", layout_name)
 		try:
-			parsed = json.loads(raw)
+			parsed = json.loads(doc.layout or "[]")
 		except (TypeError, ValueError):
 			continue
+		if not isinstance(parsed, list):
+			continue
+		present = {_field_name(f) for col in _iter_columns(parsed) for f in (col.get("fields") or [])}
+		if "fen_partner_type" in present:
+			continue
 		if _append_field_to_layout_section(parsed, section_name, "fen_partner_type"):
-			frappe.db.set_value(
-				"CRM Fields Layout", layout_name, "layout", json.dumps(parsed), update_modified=False
-			)
+			doc.layout = json.dumps(parsed)
+			doc.save(ignore_permissions=True)
 
 
 def _ensure_priority_in_quick_filters() -> None:

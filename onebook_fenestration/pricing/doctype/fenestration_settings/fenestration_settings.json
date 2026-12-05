@@ -32,7 +32,15 @@
    "fieldtype": "Float",
    "label": "Cutting Kerf (mm)",
    "default": "10",
-   "description": "Saw cut width lost per piece.",
+   "description": "CNC saw blade kerf width lost per cut (4-10 mm).",
+   "non_negative": 1
+  },
+  {
+   "fieldname": "bar_trim_mm",
+   "fieldtype": "Float",
+   "label": "Bar End Trim (mm)",
+   "default": "20",
+   "description": "Total length trimmed from both ends of each stock bar (10 mm per corner = 20 mm).",
    "non_negative": 1
   },
   {
@@ -83,6 +91,7 @@
   "default_finish",
   "billing_area_basis",
   "cut_kerf_mm",
+  "bar_trim_mm",
   "min_rest_mm"
  ]
 }

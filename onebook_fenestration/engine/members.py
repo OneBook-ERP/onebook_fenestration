@@ -128,7 +128,7 @@ def cut_members(
 					)
 				)
 			else:
-				sq_angles = (90, 45) if position == "L" else (45, 90)
+				sq_angles = (90, 135) if position == "L" else (45, 90)
 				members.append(
 					CutMember(
 						FRAME_PANEL,

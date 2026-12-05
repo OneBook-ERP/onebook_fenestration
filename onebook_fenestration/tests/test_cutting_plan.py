@@ -155,7 +155,9 @@ class TestCuttingPlan(IntegrationTestCase):
 		pieces = collect_pieces([order.name])[(profile, finish)]
 		info = frappe.db.get_value("Fenestration Profile", profile, ("kg_per_m", "bar_lengths"), as_dict=True)
 		expected = wastage(
-			optimize(pieces, parse_bar_lengths(info.bar_lengths, profile), kerf=10, min_rest=500),
+			optimize(
+				pieces, parse_bar_lengths(info.bar_lengths, profile), kerf=10, min_rest=500, bar_trim_mm=20
+			),
 			info.kg_per_m,
 		)
 		row = next(r for r in plan.summary if r.profile == profile and r.finish == finish)
@@ -222,7 +224,7 @@ class TestCuttingPlan(IntegrationTestCase):
 		frappe.db.set_single_value("Fenestration Settings", fieldname, value)
 
 	def test_settings_seeded(self):
-		for fieldname, value in (("cut_kerf_mm", 10), ("min_rest_mm", 500)):
+		for fieldname, value in (("cut_kerf_mm", 10), ("bar_trim_mm", 20), ("min_rest_mm", 500)):
 			row = stored_value(fieldname)
 			self.assertEqual(float(row), value)
 
@@ -232,10 +234,11 @@ class TestCuttingPlan(IntegrationTestCase):
 		plan = self.new_plan([order.name])
 		plan.insert()
 		self.assertEqual(plan.kerf_mm, 0)
+		trim = float(plan.get("bar_trim_mm") or 0)
 		for group in json.loads(plan.plan_json)["groups"]:
 			for bar in group["bars"]:
 				self.assertEqual(
-					bar["bar_length"] - bar["remainder_mm"], sum(p["length"] for p in bar["pieces"])
+					bar["bar_length"] - trim - bar["remainder_mm"], sum(p["length"] for p in bar["pieces"])
 				)
 
 	def test_zero_min_rest_survives_reload(self):

@@ -1,7 +1,7 @@
 <template>
 	<div
 		ref="stageEl"
-		class="relative h-full w-full overflow-hidden bg-[#f8fafc] select-none"
+		class="relative z-0 h-full w-full overflow-hidden bg-[#f8fafc] select-none"
 		data-testid="window-3d-view"
 		@click="onStageClick"
 		@dragenter.prevent="onDragOver"
@@ -22,11 +22,19 @@
 			"
 		/>
 
+		<canvas
+			v-if="webGLSupported"
+			ref="hudCanvasEl"
+			data-testid="window-3d-hud"
+			class="window3d-hud-canvas pointer-events-none absolute inset-0 z-[5] block h-full w-full"
+			:class="sceneReady ? 'is-ready' : 'is-loading'"
+		/>
+
 		<!-- Gradual blur + centered Uiverse loader while 3D preview is calculating -->
 		<div
 			v-if="webGLSupported"
 			data-testid="window-3d-loader"
-			class="window3d-loader-overlay pointer-events-none absolute inset-0 z-20 flex items-center justify-center"
+			class="window3d-loader-overlay absolute inset-0 z-10 flex items-center justify-center"
 			:class="sceneReady ? 'is-ready' : 'is-loading'"
 			:aria-busy="!sceneReady"
 		>
@@ -106,6 +114,14 @@ import {
 import type { Design, SashNode, SectionPieceTransform } from "@/design/types";
 import type { SectionPiece } from "@/api";
 import { useDesignerStore } from "@/stores/designer";
+import {
+	computeOuterDimOffset,
+	extractRootSplit,
+	Window3dHudOverlay,
+	type HudBarEntry,
+	type HudCellEntry,
+	type Window3dHudModel,
+} from "./window3dHud";
 
 const props = withDefaults(
 	defineProps<{
@@ -139,6 +155,9 @@ const store = useDesignerStore();
 
 const stageEl = ref<HTMLDivElement | null>(null);
 const canvasEl = ref<HTMLCanvasElement | null>(null);
+const hudCanvasEl = ref<HTMLCanvasElement | null>(null);
+const hudOverlay = new Window3dHudOverlay();
+let hudModel: Window3dHudModel | null = null;
 const openAngle = ref(props.sashesOpen ? 45 : 0);
 const shaderMode = ref<"v2">("v2");
 const activeCameraPreset = ref<"iso" | "front" | "exterior" | "mitre">(
@@ -164,6 +183,31 @@ let camera: THREE.PerspectiveCamera | null = null;
 let controls: OrbitControls | null = null;
 let animFrameId: number | null = null;
 let resizeObserver: ResizeObserver | null = null;
+let resizeTimer: ReturnType<typeof setTimeout> | undefined;
+let renderTick: (() => void) | null = null;
+let pendingRenderFrames = 0;
+let isOrbitInteracting = false;
+let isInAnimateTick = false;
+
+function scheduleRender(frames = 2) {
+	pendingRenderFrames = Math.max(pendingRenderFrames, frames);
+	if (
+		!isUnmounted &&
+		!isInAnimateTick &&
+		animFrameId === null &&
+		renderTick &&
+		typeof requestAnimationFrame === "function"
+	) {
+		animFrameId = requestAnimationFrame(renderTick);
+	}
+}
+
+function markShadowsDirty() {
+	if (renderer) {
+		renderer.shadowMap.needsUpdate = true;
+	}
+	scheduleRender(2);
+}
 
 const profileOutlines = ref<Record<string, SectionOutline>>({});
 /** Cuts through every panel centre.  Their start/end values are the same
@@ -278,10 +322,14 @@ function finishModelLoad() {
 		if (isUnmounted) return;
 		if (typeof requestAnimationFrame === "function") {
 			requestAnimationFrame(() => {
-				if (!isUnmounted) sceneReady.value = true;
+				if (!isUnmounted) {
+					sceneReady.value = true;
+					scheduleRender(2);
+				}
 			});
 		} else {
 			sceneReady.value = true;
+			scheduleRender(2);
 		}
 	};
 	if (wait > 0) {
@@ -1144,6 +1192,7 @@ function rebuild3DWindow() {
 		store.seriesVersion &&
 		loadedOutlinesKey !== designOutlinesKey(props.design, store.seriesVersion)
 	) {
+		hudModel = null;
 		return;
 	}
 
@@ -1164,6 +1213,9 @@ function rebuild3DWindow() {
 		material?.dispose();
 	interactiveMeshes.length = 0;
 	sashPivots.length = 0;
+	const hudBars: HudBarEntry[] = [];
+	const hudCells: HudCellEntry[] = [];
+	let hudSashCounter = 0;
 
 	const rootGroup = new THREE.Group();
 	rootGroup.name = "window-root";
@@ -1400,6 +1452,20 @@ function rebuild3DWindow() {
 			{ start: seatFor(true), end: seatFor(false) }
 		);
 		rootGroup.add(barMesh);
+		hudBars.push({
+			id: bar.id,
+			dir: bar.dir,
+			x:
+				bar.dir === "v"
+					? innerBar.x - (barShape.alongOffset || 0)
+					: innerBar.x + innerBar.length / 2,
+			y:
+				bar.dir === "v"
+					? innerBar.y + innerBar.length / 2
+					: innerBar.y + (barShape.alongOffset || 0),
+			interiorZ: sectionDepthToWorldZ(barShape.depth + barShape.depthOffset),
+			exteriorZ: sectionDepthToWorldZ(barShape.depthOffset),
+		});
 	}
 
 	// Collect structural occluder bounds (outer frame + mullions/transoms) in rootGroup local coords
@@ -1420,8 +1486,10 @@ function rebuild3DWindow() {
 	}
 
 	// 3. Cells (Sashes, Fixed Glass, Louvers)
-	for (const cell of geom.cells) {
+	for (let cellIdx = 0; cellIdx < geom.cells.length; cellIdx++) {
+		const cell = geom.cells[cellIdx];
 		if (cell.node.type === "sash") {
+			hudSashCounter += 1;
 			const sashNode = cell.node as SashNode;
 			const isSlidingSash = Boolean(sashNode.isSliding);
 			// Cut pieces are keyed by panel (F1-S1), not the design path (F1.0).
@@ -1799,6 +1867,31 @@ function rebuild3DWindow() {
 				slideTravel: sashW * 0.72,
 				initialX: pivotGroup.position.x,
 			});
+			hudCells.push({
+				idx: cellIdx,
+				kind: "sash",
+				x0: 0,
+				y0: 0,
+				x1: sashW,
+				y1: sashH,
+				interiorZ: sectionDepthToWorldZ(sashShape.depth + sashShape.depthOffset),
+				exteriorZ: sectionDepthToWorldZ(sashShape.depthOffset),
+				sashId: `S${hudSashCounter}`,
+				sashGroup,
+				sashFaceWidth: sashShape.faceWidth,
+				gx0: glassMesh.position.x - glassW / 2,
+				gy0: glassMesh.position.y - glassH / 2,
+				gx1: glassMesh.position.x + glassW / 2,
+				gy1: glassMesh.position.y + glassH / 2,
+				isSliding: isSlidingSash,
+				slideFixed: Boolean(sashNode.slideFixed),
+				slideDir: sashNode.slideDir || "right",
+				hinge,
+				opening,
+				isDoor: sashNode.sashConfig === "door",
+				activeLeaf: sashNode.activeLeaf !== false,
+				ghh: sashNode.ghh,
+			});
 		} else if (cell.node.type === "louver") {
 			const xs = sectionSpan(cell.path, "louver", "h");
 			const ys = sectionSpan(cell.path, "louver", "v");
@@ -1810,12 +1903,16 @@ function rebuild3DWindow() {
 				cell.y + cell.h === design.height ? frameSides.T.faceWidth : DEFAULT_BAR_WIDTH / 2;
 			const isGlass = cell.node.bladeMaterial === "glass";
 			const louverPiece = sectionPieces(cell.path, "louver")[0];
+			const louverX = xs?.min ?? cell.x + left;
+			const louverY = ys?.min ?? cell.y + bottom;
+			const louverW = Math.max(1, xs ? xs.max - xs.min : cell.w - left - right);
+			const louverH = Math.max(1, ys ? ys.max - ys.min : cell.h - bottom - top);
 			const group = createLouverGroup(
 				{
-					x: xs?.min ?? cell.x + left,
-					y: ys?.min ?? cell.y + bottom,
-					width: Math.max(1, xs ? xs.max - xs.min : cell.w - left - right),
-					height: Math.max(1, ys ? ys.max - ys.min : cell.h - bottom - top),
+					x: louverX,
+					y: louverY,
+					width: louverW,
+					height: louverH,
 				},
 				cell.node.blades,
 				cell.path,
@@ -1832,6 +1929,16 @@ function rebuild3DWindow() {
 			);
 			for (const blade of group.children) interactiveMeshes.push(blade as THREE.Mesh);
 			rootGroup.add(group);
+			hudCells.push({
+				idx: cellIdx,
+				kind: "louver",
+				x0: louverX,
+				y0: louverY,
+				x1: louverX + louverW,
+				y1: louverY + louverH,
+				interiorZ: sectionDepthToWorldZ(frameShape.depth + frameShape.depthOffset),
+				exteriorZ: sectionDepthToWorldZ(frameShape.depthOffset),
+			});
 		} else {
 			// Fixed glass uses its own pane and bead geometry.
 			const paneAssembly = assemblyPane(cell.path);
@@ -1886,6 +1993,16 @@ function rebuild3DWindow() {
 				sectionDepthToWorldZ(effGlassDepth)
 			);
 			rootGroup.add(glassMesh);
+			hudCells.push({
+				idx: cellIdx,
+				kind: "fixed",
+				x0: glassMesh.position.x - cellW / 2,
+				y0: glassMesh.position.y - cellH / 2,
+				x1: glassMesh.position.x + cellW / 2,
+				y1: glassMesh.position.y + cellH / 2,
+				interiorZ: glassMesh.position.z - glassThickness / 2,
+				exteriorZ: glassMesh.position.z + glassThickness / 2,
+			});
 
 			for (const role of ["bead", "gasket"]) {
 				const beadPanel = panelFor(cell.path, role);
@@ -1971,8 +2088,26 @@ function rebuild3DWindow() {
 		rootGroup.add(mesh);
 		interactiveMeshes.push(mesh);
 	}
+	const frameInteriorZ = sectionDepthToWorldZ(frameShape.depth + frameShape.depthOffset);
+	const frameExteriorZ = sectionDepthToWorldZ(frameShape.depthOffset);
+	const bottomFaceWidth =
+		frameCfg === "3-side" ? 0 : frameCfg === "3-side-threshold" ? 17 : frameShape.faceWidth;
+	hudModel = {
+		width: design.width,
+		height: design.height,
+		frameCfg,
+		frameFaceWidth: frameShape.faceWidth,
+		bottomFaceWidth,
+		frameInteriorZ,
+		frameExteriorZ,
+		frameMidZ: (frameInteriorZ + frameExteriorZ) / 2,
+		rootSplit: extractRootSplit(design),
+		bars: hudBars,
+		cells: hudCells,
+	};
 	updateSashOpeningAngles();
 	highlightSelection();
+	markShadowsDirty();
 	// Frame camera on initial mount & once real section outlines arrive
 	if (!hasFramedOnce) {
 		setCameraPreset(activeCameraPreset.value);
@@ -1981,6 +2116,7 @@ function rebuild3DWindow() {
 	if (hasCompletedInitialOutlines) {
 		finishModelLoad();
 	}
+	scheduleRender(3);
 }
 
 function panelFor(path: string, role: string): string {
@@ -2100,6 +2236,7 @@ function highlightSelection() {
 		else if (kind === "gasket") mesh.material = gasketMat;
 		else mesh.material = selected ? selectedFrameMat : frameMat;
 	}
+	scheduleRender(2);
 }
 
 // ---------------------------------------------------------------------------
@@ -2131,11 +2268,14 @@ function updateSashOpeningAngles() {
 			sp.pivot.rotation.y = sp.initialRotY + (outward ? rad : -rad);
 		} else if (sp.hinge === "top") {
 			sp.pivot.rotation.x = sp.initialRotX + (outward ? -rad : rad);
+		} else if (sp.hinge === "bottom") {
+			sp.pivot.rotation.x = sp.initialRotX + (outward ? rad : -rad);
 		}
 	}
+	markShadowsDirty();
 }
 
-watch(openAngle, () => undefined);
+watch(openAngle, () => scheduleRender(2));
 
 // ---------------------------------------------------------------------------
 // Camera Presets
@@ -2177,11 +2317,18 @@ function setCameraPreset(preset: "iso" | "front" | "exterior" | "mitre", animate
 			? stageEl.value.clientWidth / stageEl.value.clientHeight
 			: 1
 	);
-	const fitHeight = Math.max(size.y, size.x / aspect) * 1.38;
+	const hudPad = computeOuterDimOffset(size.x, size.y) + 55;
+	const fitHeight = Math.max(
+		size.y * 1.38,
+		size.y + hudPad * 2,
+		(size.x * 1.38) / aspect,
+		(size.x + hudPad * 2) / aspect
+	);
 	const frontDistance = fitHeight / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)));
 	camera.aspect = aspect;
 	camera.near = Math.max(8, frontDistance * 0.025);
 	camera.far = Math.max(6000, frontDistance * 10);
+	controls.maxDistance = Math.max(15000, frontDistance * 4);
 	camera.updateProjectionMatrix();
 
 	let target = center.clone();
@@ -2229,8 +2376,9 @@ function setCameraPreset(preset: "iso" | "front" | "exterior" | "mitre", animate
 			startTarget: controls.target.clone(),
 			endTarget: target.clone(),
 			t0: performance.now(),
-			durMs: 420,
+			durMs: 280,
 		};
+		scheduleRender(2);
 		return;
 	}
 
@@ -2239,6 +2387,7 @@ function setCameraPreset(preset: "iso" | "front" | "exterior" | "mitre", animate
 	camera.position.copy(destPos);
 	camera.lookAt(target);
 	controls.update();
+	scheduleRender(2);
 }
 
 function resetCam() {
@@ -2256,6 +2405,7 @@ watch(
 			skipNextSideWatch = false;
 			return;
 		}
+		if (isOrbitInteracting) return;
 		setCameraPreset(nextSide === "outside" ? "exterior" : "front", true);
 	}
 );
@@ -2302,6 +2452,7 @@ function onStageClick(e: MouseEvent) {
 function onPointerDown(e: PointerEvent) {
 	camOrbitAnim = null;
 	pointerDownPos = { x: e.clientX, y: e.clientY };
+	scheduleRender(2);
 }
 
 function parseDragPayload(e: DragEvent): { kind: string; id: string } | null {
@@ -2457,9 +2608,11 @@ function initThree() {
 			logarithmicDepthBuffer: false,
 			powerPreference: "high-performance",
 		});
-		renderer.setSize(width, height);
-		renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+		renderer.setSize(width, height, false);
+		renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
 		renderer.shadowMap.enabled = true;
+		renderer.shadowMap.autoUpdate = false;
+		renderer.shadowMap.needsUpdate = true;
 		renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 		renderer.toneMapping = THREE.ACESFilmicToneMapping;
 		renderer.toneMappingExposure = 1.0;
@@ -2470,9 +2623,25 @@ function initThree() {
 
 	controls = new OrbitControls(camera, renderer.domElement);
 	controls.enableDamping = true;
-	controls.dampingFactor = 0.08;
+	controls.dampingFactor = 0.35;
+	controls.rotateSpeed = 1.2;
+	controls.zoomSpeed = 1.5;
+	controls.panSpeed = 1.2;
+	controls.screenSpacePanning = true;
 	controls.maxDistance = 15000;
 	controls.minDistance = 50;
+	controls.addEventListener("start", () => {
+		isOrbitInteracting = true;
+		camOrbitAnim = null;
+		scheduleRender(2);
+	});
+	controls.addEventListener("change", () => {
+		scheduleRender(2);
+	});
+	controls.addEventListener("end", () => {
+		isOrbitInteracting = false;
+		scheduleRender(4);
+	});
 
 	// Studio Lighting Setup
 	const pmrem = new THREE.PMREMGenerator(renderer);
@@ -2505,71 +2674,128 @@ function initThree() {
 
 	stageEl.value.addEventListener("pointerdown", onPointerDown);
 
+	let lastCommittedW = width;
+	let lastCommittedH = height;
+
 	const animate = () => {
-		animFrameId = requestAnimationFrame(animate);
-		// Keep geometry static and ease only pivot transforms.
-		const target = openAngle.value;
-		if (Math.abs(animatedOpenAngle - target) > 0.05) {
-			animatedOpenAngle += (target - animatedOpenAngle) * 0.18;
-			updateSashOpeningAngles();
-		} else if (animatedOpenAngle !== target) {
-			animatedOpenAngle = target;
-			updateSashOpeningAngles();
-		}
-		if (camOrbitAnim && camera && controls) {
-			const t = Math.min(1, (performance.now() - camOrbitAnim.t0) / camOrbitAnim.durMs);
-			const e = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
-			const az = camOrbitAnim.startAzimuth + camOrbitAnim.deltaAzimuth * e;
-			const dist =
-				camOrbitAnim.startDist + (camOrbitAnim.targetDist - camOrbitAnim.startDist) * e;
-			const oy = camOrbitAnim.startY + (camOrbitAnim.targetY - camOrbitAnim.startY) * e;
-			const curTarget = camOrbitAnim.startTarget.clone().lerp(camOrbitAnim.endTarget, e);
-			controls.target.copy(curTarget);
-			camera.position.set(
-				curTarget.x + dist * Math.sin(az),
-				curTarget.y + oy,
-				curTarget.z + dist * Math.cos(az)
-			);
-			camera.lookAt(curTarget);
-			if (t >= 1) camOrbitAnim = null;
-		}
-		controls?.update();
-		if (!camOrbitAnim && camera && controls) {
-			const nextSide: "inside" | "outside" =
-				camera.position.z - controls.target.z >= 0 ? "outside" : "inside";
-			if (nextSide !== props.side) {
-				skipNextSideWatch = true;
-				emit("update:side", nextSide);
+		animFrameId = null;
+		if (isUnmounted) return;
+
+		isInAnimateTick = true;
+		let keepAnimating = false;
+		try {
+			// Keep geometry static and ease only pivot transforms.
+			const target = openAngle.value;
+			if (Math.abs(animatedOpenAngle - target) > 0.05) {
+				animatedOpenAngle += (target - animatedOpenAngle) * 0.18;
+				updateSashOpeningAngles();
+				keepAnimating = true;
+			} else if (animatedOpenAngle !== target) {
+				animatedOpenAngle = target;
+				updateSashOpeningAngles();
+				keepAnimating = true;
 			}
-		}
-		if (camera && controls) {
-			const dist = Math.max(1, camera.position.distanceTo(controls.target));
-			const near = Math.max(8, dist * 0.025);
-			const far = Math.max(6000, dist * 10);
-			if (
-				Math.abs(camera.near - near) > near * 0.2 ||
-				Math.abs(camera.far - far) > far * 0.2
-			) {
-				camera.near = near;
-				camera.far = far;
-				camera.updateProjectionMatrix();
+			if (camOrbitAnim && camera && controls) {
+				const t = Math.min(1, (performance.now() - camOrbitAnim.t0) / camOrbitAnim.durMs);
+				const e = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+				const az = camOrbitAnim.startAzimuth + camOrbitAnim.deltaAzimuth * e;
+				const dist =
+					camOrbitAnim.startDist +
+					(camOrbitAnim.targetDist - camOrbitAnim.startDist) * e;
+				const oy = camOrbitAnim.startY + (camOrbitAnim.targetY - camOrbitAnim.startY) * e;
+				const curTarget = camOrbitAnim.startTarget.clone().lerp(camOrbitAnim.endTarget, e);
+				controls.target.copy(curTarget);
+				camera.position.set(
+					curTarget.x + dist * Math.sin(az),
+					curTarget.y + oy,
+					curTarget.z + dist * Math.cos(az)
+				);
+				camera.lookAt(curTarget);
+				if (t >= 1) camOrbitAnim = null;
+				keepAnimating = true;
+			} else if (controls?.update()) {
+				keepAnimating = true;
 			}
+			if (!camOrbitAnim && camera && controls) {
+				const nextSide: "inside" | "outside" =
+					camera.position.z - controls.target.z >= 0 ? "outside" : "inside";
+				if (nextSide !== props.side) {
+					skipNextSideWatch = true;
+					emit("update:side", nextSide);
+				}
+			}
+			if (camera && controls) {
+				const dist = Math.max(1, camera.position.distanceTo(controls.target));
+				const near = Math.max(8, dist * 0.025);
+				const far = Math.max(6000, dist * 10);
+				if (
+					Math.abs(camera.near - near) > near * 0.2 ||
+					Math.abs(camera.far - far) > far * 0.2
+				) {
+					camera.near = near;
+					camera.far = far;
+					camera.updateProjectionMatrix();
+					pendingRenderFrames = Math.max(pendingRenderFrames, 1);
+				}
+			}
+			if ((keepAnimating || pendingRenderFrames > 0) && renderer && scene && camera) {
+				renderer.render(scene, camera);
+				if (hudCanvasEl.value) {
+					const hudRoot = scene.getObjectByName("window-root");
+					const vw = stageEl.value?.clientWidth || lastCommittedW;
+					const vh = stageEl.value?.clientHeight || lastCommittedH;
+					if (sceneReady.value && hudModel && hudRoot && vw > 0 && vh > 0) {
+						hudOverlay.render(
+							hudCanvasEl.value,
+							hudModel,
+							hudRoot,
+							camera,
+							controls?.target.z ?? 0,
+							vw,
+							vh
+						);
+					} else {
+						hudOverlay.clear(hudCanvasEl.value);
+					}
+				}
+				if (pendingRenderFrames > 0) pendingRenderFrames--;
+			}
+		} finally {
+			isInAnimateTick = false;
 		}
-		if (renderer && scene && camera) {
-			renderer.render(scene, camera);
+		if (
+			!isUnmounted &&
+			(keepAnimating || isOrbitInteracting || pendingRenderFrames > 0) &&
+			animFrameId === null
+		) {
+			animFrameId = requestAnimationFrame(animate);
 		}
 	};
-	animate();
+	renderTick = animate;
+	scheduleRender(3);
 
 	resizeObserver = new ResizeObserver(() => {
 		if (!stageEl.value || !renderer || !camera) return;
 		const w = stageEl.value.clientWidth;
 		const h = stageEl.value.clientHeight;
-		if (w > 0 && h > 0) {
-			camera.aspect = w / h;
-			camera.updateProjectionMatrix();
-			renderer.setSize(w, h);
-		}
+		if (w <= 0 || h <= 0) return;
+		// Update projection immediately so proportions stay exact while drawer width animates,
+		// and defer WebGL backbuffer reallocation until resize settles to avoid animation stutter.
+		camera.aspect = w / h;
+		camera.updateProjectionMatrix();
+		scheduleRender(2);
+		clearTimeout(resizeTimer);
+		resizeTimer = setTimeout(() => {
+			if (isUnmounted || !stageEl.value || !renderer || !camera) return;
+			const fw = stageEl.value.clientWidth;
+			const fh = stageEl.value.clientHeight;
+			if (fw > 0 && fh > 0 && (fw !== lastCommittedW || fh !== lastCommittedH)) {
+				lastCommittedW = fw;
+				lastCommittedH = fh;
+				renderer.setSize(fw, fh, false);
+				scheduleRender(2);
+			}
+		}, 140);
 	});
 	resizeObserver.observe(stageEl.value);
 }
@@ -2582,17 +2808,25 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
 	isUnmounted = true;
+	hudModel = null;
+	if (hudCanvasEl.value) hudOverlay.clear(hudCanvasEl.value);
 	outlineRequest++;
+	clearTimeout(resizeTimer);
 	stageEl.value?.removeEventListener("pointerdown", onPointerDown);
 });
 
 onUnmounted(() => {
 	isUnmounted = true;
+	hudModel = null;
+	if (hudCanvasEl.value) hudOverlay.clear(hudCanvasEl.value);
 	outlineRequest++;
 	clearTimeout(rebuildTimer);
 	clearTimeout(outlineTimer);
 	clearTimeout(revealTimer);
+	clearTimeout(resizeTimer);
+	renderTick = null;
 	if (animFrameId !== null) cancelAnimationFrame(animFrameId);
+	animFrameId = null;
 	stageEl.value?.removeEventListener("pointerdown", onPointerDown);
 	resizeObserver?.disconnect();
 
@@ -2659,6 +2893,14 @@ watch(
 	() => store.seriesVersion,
 	() => loadOutlines(true)
 );
+
+watch(sceneReady, (ready) => {
+	if (ready) {
+		scheduleRender(2);
+	} else if (hudCanvasEl.value) {
+		hudOverlay.clear(hudCanvasEl.value);
+	}
+});
 </script>
 
 <style scoped>
@@ -2668,6 +2910,10 @@ canvas {
 
 .window3d-canvas-reveal {
 	transition: opacity 0.7s ease-in-out, filter 0.7s ease-in-out, transform 0.7s ease-in-out;
+}
+
+.window3d-canvas-reveal.is-initial-loading,
+.window3d-canvas-reveal.is-loading {
 	will-change: opacity, filter, transform;
 }
 
@@ -2707,5 +2953,25 @@ canvas {
 	backdrop-filter: blur(0px);
 	visibility: hidden;
 	pointer-events: none;
+}
+
+.window3d-hud-canvas {
+	transition: opacity 0.35s ease-in-out;
+}
+
+.window3d-hud-canvas.is-loading {
+	opacity: 0;
+}
+
+.window3d-hud-canvas.is-ready {
+	opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.window3d-canvas-reveal,
+	.window3d-loader-overlay,
+	.window3d-hud-canvas {
+		transition: none;
+	}
 }
 </style>

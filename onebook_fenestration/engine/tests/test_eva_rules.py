@@ -77,7 +77,7 @@ class TestEvaPhase1Rules(unittest.TestCase):
 		res = compute(d, cs4800_door_snapshot())
 		frame_cuts = [(m.position, m.length, m.angles) for m in res.members if m.role == "frame"]
 		self.assertEqual(
-			sorted(frame_cuts), [("L", 1500.0, (90, 45)), ("R", 1500.0, (45, 90)), ("T", 1500.0, (45, 45))]
+			sorted(frame_cuts), [("L", 1500.0, (90, 135)), ("R", 1500.0, (45, 90)), ("T", 1500.0, (45, 135))]
 		)
 
 	def test_w6_3_side_low_threshold_and_active_passive_door(self):
@@ -118,9 +118,9 @@ class TestEvaPhase1Rules(unittest.TestCase):
 			sorted(frame_cuts),
 			[
 				("B", "CS4814", 1401.0, (90, 90)),
-				("L", "CS4805", 1500.0, (90, 45)),
+				("L", "CS4805", 1500.0, (90, 135)),
 				("R", "CS4805", 1500.0, (45, 90)),
-				("T", "CS4805", 1500.0, (45, 45)),
+				("T", "CS4805", 1500.0, (45, 135)),
 			],
 		)
 		door_sashes = [m for m in res.members if m.role == "sash"]

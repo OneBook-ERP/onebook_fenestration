@@ -104,6 +104,7 @@ jinja = {
 		"onebook_fenestration.utils.jinja.fen_window_cutting_sheet",
 		"onebook_fenestration.utils.jinja.fen_project_cutting_sheet",
 		"onebook_fenestration.utils.jinja.fen_cutting_sheet_html",
+		"onebook_fenestration.utils.jinja.fen_party_name",
 	]
 }
 
@@ -127,6 +128,7 @@ before_uninstall = "onebook_fenestration.setup.install.before_uninstall"
 
 # before_app_install = "onebook_fenestration.utils.before_app_install"
 # after_app_install = "onebook_fenestration.utils.after_app_install"
+after_app_install = "onebook_fenestration.setup.install.after_app_install"
 
 # Integration Cleanup
 # -------------------
@@ -188,6 +190,7 @@ doc_events = {
 	},
 	"CRM Deal": {
 		"validate": "onebook_fenestration.crm.lead.validate_deal_priority",
+		"on_update": "onebook_fenestration.crm.quotation.sync_projects_on_deal_won",
 	},
 	"CRM Task": {
 		"validate": "onebook_fenestration.crm.lead.sync_task_priority_rank",
@@ -195,6 +198,12 @@ doc_events = {
 	"Customer": {
 		"validate": "onebook_fenestration.crm.quotation.sync_customer_partner_group",
 		"after_insert": "onebook_fenestration.crm.quotation.sync_customer_partner_type_on_insert",
+		"on_update": "onebook_fenestration.crm.quotation.sync_projects_on_customer_link",
+	},
+	"Quotation": {
+		"validate": "onebook_fenestration.crm.quotation.ensure_crm_deal_quotation_customer_name",
+		"before_save": "onebook_fenestration.crm.quotation.ensure_crm_deal_quotation_customer_name",
+		"before_submit": "onebook_fenestration.crm.quotation.ensure_crm_deal_quotation_customer_name",
 	},
 	"ERPNext CRM Settings": {
 		"on_update": "onebook_fenestration.crm.quotation.sync_erpnext_crm_settings",
@@ -331,3 +340,5 @@ override_whitelisted_methods = {
 website_route_rules = [
 	{"from_route": "/fenestration/<path:app_path>", "to_route": "fenestration"},
 ]
+
+after_request = ["onebook_fenestration.crm.theme.inject_crm_sidebar_theme"]

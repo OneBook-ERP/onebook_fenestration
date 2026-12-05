@@ -86,7 +86,7 @@ describe('ResultsBar', () => {
 		expect(headers(w)).toEqual(['Profile', 'Code', 'Length (mm)', 'Angles', 'Qty', 'Position', 'Panel'])
 		const text = w.find('tbody').text()
 		expect(text).toContain('1219.0')
-		expect(text).toContain('45° / 45°')
+		expect(text).toContain('45° / 135°')
 		expect(text).toContain('Outer Frame')
 		expect(w.findAll('tbody tr')).toHaveLength(2)
 		expect(w.findAll('tbody tr')[0].text()).toContain('F1')
@@ -116,7 +116,9 @@ describe('ResultsBar', () => {
 	it('live price label', () => {
 		const w = mountBar(base)
 		expect(w.text()).toContain('Live price ₹1,000.00')
-		expect(w.text()).toContain('From current rates; saved designs keep their priced value until repriced.')
+		expect(w.get('[data-testid="results-live-price"]').attributes('title')).toContain(
+			'From current rates; saved designs keep their priced value until repriced.',
+		)
 	})
 
 	it('results drawer collapses and persists', async () => {
@@ -143,5 +145,38 @@ describe('ResultsBar', () => {
 		expect(w.find('tfoot').text()).toContain('3.66 m')
 		await tab(w, 'Gaskets').trigger('click')
 		expect(w.find('tfoot').text()).toContain('2.750 m')
+	})
+
+	it('renders Pricing empty state, Glass mm headers, and Issues click selection', async () => {
+		const withIssues = {
+			...base,
+			issues: [{ path: 'F1.0', severity: 'error', message: 'Sash too wide' }],
+		}
+		const w = mountBar(withIssues)
+		await tab(w, 'Glass').trigger('click')
+		expect(headers(w)).toEqual(['Panel', 'No.', 'Material', 'Width (mm)', 'Height (mm)', 'Exhaust cut'])
+
+		await tab(w, 'Pricing').trigger('click')
+		expect(w.find('tbody').text()).toContain('No pricing lines available.')
+
+		await tab(w, 'Issues').trigger('click')
+		await w.get('[data-issue-path="F1.0"]').trigger('click')
+		expect(useDesignerStore().selectedPath).toBe('F1.0')
+	})
+
+	it('handles error states cleanly while keeping toggle interactive', async () => {
+		const store = useDesignerStore()
+		store.error = 'Compute timed out'
+		const w = mountBar(null)
+		expect(w.get('[role="alert"]').text()).toContain('Compute timed out')
+		expect(w.text()).toContain('Results unavailable.')
+		const toggleBtn = w.findAll('button').find((b) => b.text() === 'Hide results')!
+		expect((toggleBtn.element as HTMLButtonElement).disabled).toBe(false)
+		await toggleBtn.trigger('click')
+		expect(w.find('table').exists()).toBe(false)
+
+		store.result = base as never
+		await w.vm.$nextTick()
+		expect(w.get('[data-testid="results-summary-bar"] > div').classes()).toContain('opacity-50')
 	})
 })

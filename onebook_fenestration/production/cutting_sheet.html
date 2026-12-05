@@ -31,6 +31,10 @@
 	.cs-doc .prof-head-wrap { page-break-inside: avoid; }
 	.cs-doc .prof-head { background: #F8FAFC; border-bottom: 1px solid #CBD5E1; border-left: 4px solid #0F172A; page-break-inside: avoid; }
 	.cs-doc .prof-head td { border: 0; padding: 7px 9px; vertical-align: middle; }
+	.cs-doc .prof-meta-grid { width: 100%; border-collapse: collapse; margin-top: 5px; }
+	.cs-doc .prof-meta-grid td { border: 0; padding: 2px 10px 2px 0; vertical-align: top; width: 50%; }
+	.cs-doc .prof-meta-lbl { font-size: 6.5pt; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: #64748B; display: block; line-height: 1.1; }
+	.cs-doc .prof-meta-val { font-size: 7.8pt; font-weight: 600; color: #0F172A; display: block; line-height: 1.3; margin-top: 1px; }
 	.cs-doc .prof-sec { width: 14mm; height: 14mm; background: #FFFFFF; border: 1px solid #CBD5E1; text-align: center; vertical-align: middle; padding: 2px; margin: 0 auto; }
 	.cs-doc .prof-sec img { max-width: 12mm; max-height: 12mm; display: inline-block; vertical-align: middle; }
 
@@ -40,14 +44,6 @@
 	.cs-doc .pat-meta { width: 100%; margin-bottom: 3px; }
 	.cs-doc .pat-meta td { border: 0; padding: 0; vertical-align: middle; }
 	.cs-doc .pat-mult { display: inline-block; background: #0F172A; color: #FFFFFF; font-size: 8.5pt; font-weight: 700; padding: 1px 7px; border-radius: 3px; margin-right: 6px; }
-	.cs-doc .pat-eq { font-size: 7.6pt; color: #475569; margin-top: 3px; padding: 3px 6px; background: #F8FAFC; border-left: 2px solid #94A3B8; font-variant-numeric: tabular-nums; }
-
-	.cs-doc .cut-tbl { width: 100%; border-collapse: collapse; }
-	.cs-doc .cut-tbl th { background: #F1F5F9; color: #475569; font-size: 7.2pt; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; padding: 4px 9px; border-top: 1px solid #E2E8F0; border-bottom: 1px solid #CBD5E1; text-align: left; }
-	.cs-doc .cut-tbl td { padding: 4px 9px; border-bottom: 1px solid #F1F5F9; font-size: 8.2pt; vertical-align: middle; }
-	.cs-doc .cut-tbl tr:last-child td { border-bottom: 0; }
-	.cs-doc .cut-tbl th.num, .cs-doc .cut-tbl td.num { text-align: right; }
-	.cs-doc .cut-tbl th.ctr, .cs-doc .cut-tbl td.ctr { text-align: center; }
 
 	.cs-doc .sum-tbl th, .cs-doc .sum-tbl td { border-bottom: 1px solid #E2E8F0; padding: 4.5px 6px; text-align: left; vertical-align: middle; font-size: 8pt; }
 	.cs-doc .sum-tbl th { font-weight: 700; font-size: 7.1pt; text-transform: uppercase; letter-spacing: 0.04em; background: #F1F5F9; color: #334155; border-top: 1px solid #CBD5E1; border-bottom: 1px solid #94A3B8; }
@@ -77,8 +73,8 @@
 		{% if m.parts %}<div class="small muted">{{ m.parts|join(" · ") }}</div>{% endif %}
 	</td>
 	<td style="width:42%; text-align:right">
-		<div class="kicker">{{ _("Cut Optimisation") }}</div>
-		<h1>{{ _("Cutting Sheet") }}</h1>
+		<div class="kicker">{{ _("Profile Cutting Plan") }}</div>
+		<h1>{{ _("Cut Optimization") }}</h1>
 		<div class="small" style="color:#334155">
 			{% if mode == "project" %}
 				<b>{{ cs.project_code ~ " · " ~ cs.groups|length ~ " " ~ _("profiles") }}</b>
@@ -95,7 +91,7 @@
 	<td style="width:26%"><div class="kicker">{{ _("Customer") }}</div><div><b>{{ cs.customer or "—" }}</b></div></td>
 	<td style="width:32%"><div class="kicker">{{ _("Project") }}</div><div><b>{{ cs.project_code or "—" }}</b>{% if cs.project_title %} · {{ cs.project_title }}{% endif %}</div></td>
 	<td style="width:17%"><div class="kicker">{{ _("Person in Charge") }}</div><div><b>{{ cs.person_in_charge or "—" }}</b></div></td>
-	<td style="width:25%"><div class="kicker">{{ _("Cutting Rules") }}</div><div style="white-space:nowrap"><b>{{ "{:,.0f}".format(cs.kerf_mm) }} mm</b> {{ _("kerf") }} · <b>≥ {{ "{:,.0f}".format(cs.min_rest_mm) }} mm</b> {{ _("rest") }}</div></td>
+	<td style="width:25%"><div class="kicker">{{ _("Cutting Rules") }}</div><div style="white-space:nowrap"><b>{{ "{:,.0f}".format(cs.kerf_mm) }} mm</b> {{ _("kerf") }}{% if cs.bar_trim_mm %} · <b>-{{ "{:,.0f}".format(cs.bar_trim_mm) }} mm</b> {{ _("trim") }} ({{ "{:,.0f}".format(cs.bar_trim_each_mm) }}+{{ "{:,.0f}".format(cs.bar_trim_each_mm) }}){% endif %} · <b>≥ {{ "{:,.0f}".format(cs.min_rest_mm) }} mm</b> {{ _("rest") }}</div></td>
 </tr></table>
 
 <table class="kpi-strip"><tr>
@@ -137,35 +133,7 @@
 				</td>
 			</tr></table>
 			{% if pat.diagram_uri %}<img src="{{ pat.diagram_uri }}" style="width:100%; height:auto; display:block" alt="Bar diagram">{% endif %}
-			<div class="pat-eq">
-				<b>{{ "{:,.0f}".format(pat.bar_length) }} mm</b> {{ _("stock") }}
-				= <b>{{ "{:,.0f}".format(pat.net_cut_mm) }} mm</b> {{ _("net cut") }}
-				+ <b>{{ "{:,.0f}".format(pat.kerf_loss_mm) }} mm</b> {{ _("saw kerf") }} ({{ pat.cut_count }} × {{ "{:,.0f}".format(cs.kerf_mm) }} mm)
-				+ <b>{{ "{:,.0f}".format(pat.remainder_mm) }} mm</b> {{ _("reusable rest") if pat.is_rest else _("scrap") }}
-			</div>
 		</div>
-		<table class="cut-tbl">
-			<thead>
-				<tr>
-					<th class="ctr" style="width:12%">{{ _("Qty") }}</th>
-					<th style="width:28%">{{ _("Member / Side") }}</th>
-					<th class="num" style="width:20%">{{ _("Cut Length (mm)") }}</th>
-					<th class="ctr" style="width:20%">{{ _("Angles") }}</th>
-					<th class="num" style="width:20%">{{ _("Window") }}</th>
-				</tr>
-			</thead>
-			<tbody>
-			{% for line in pat.cut_lines %}
-				<tr>
-					<td class="ctr"><b>{{ line.qty }}</b>{% if pat.repeat_count > 1 %} <span class="small muted">({{ line.per_bar_qty }}/bar)</span>{% endif %}</td>
-					<td><b>{{ line.side_panel }}</b></td>
-					<td class="num"><b>{{ "{:,.1f}".format(line.length) }}</b></td>
-					<td class="ctr">{{ line.angles }}</td>
-					<td class="num"><b>{{ line.ref }}</b></td>
-				</tr>
-			{% endfor %}
-			</tbody>
-		</table>
 	</div>
 {% endmacro %}
 
@@ -178,23 +146,40 @@
 				{% if g.section_uri %}<img src="{{ g.section_uri }}" alt="{{ g.profile }}">{% else %}<span class="small muted">{{ g.profile }}</span>{% endif %}
 				</div>
 			</td>
-			<td style="width:46%; line-height:1.4">
+			<td style="width:55%; vertical-align:top">
 				<div>
 					<span class="pill pill-dark">{{ g.profile }}</span>
 					&nbsp;<b>{{ g.profile_name }}</b>
 				</div>
-				<div class="small" style="margin-top:2px">
-					{% if g.finish_color %}<span class="swatch" style="background:{{ g.finish_color }}"></span>{% endif %}<b>{{ g.finish }}</b>
-					{% if g.role %}<span class="muted"> · {{ g.role }}</span>{% endif %}
-					{% if g.series %}<span class="muted"> · {{ g.series }}</span>{% endif %}
-					<span class="muted" style="white-space:nowrap"> · {{ "%.1f"|format(g.width_mm) }} × {{ "%.1f"|format(g.depth_mm) }} mm</span>
-				</div>
+				<table class="prof-meta-grid">
+					<tr>
+						<td>
+							<span class="prof-meta-lbl">{{ _("Surface Finish") }}</span>
+							<span class="prof-meta-val">{% if g.finish_color %}<span class="swatch" style="background:{{ g.finish_color }}"></span>{% endif %}{{ g.finish or "—" }}</span>
+						</td>
+						<td>
+							<span class="prof-meta-lbl">{{ _("Profile Type") }}</span>
+							<span class="prof-meta-val">{{ g.role or "—" }}</span>
+						</td>
+					</tr>
+					<tr>
+						<td>
+							<span class="prof-meta-lbl">{{ _("Profile Series") }}</span>
+							<span class="prof-meta-val">{{ g.series or "—" }}</span>
+						</td>
+						<td>
+							<span class="prof-meta-lbl">{{ _("Dimension") }}</span>
+							<span class="prof-meta-val" style="white-space:nowrap">{{ "%.1f"|format(g.width_mm) }} × {{ "%.1f"|format(g.depth_mm) }} mm</span>
+						</td>
+					</tr>
+				</table>
 			</td>
-			<td style="width:43%; text-align:right; line-height:1.4">
+			<td style="width:34%; text-align:right; vertical-align:top; line-height:1.45">
 				<div style="font-size:9.5pt; font-weight:700; color:#0F172A">{{ g.stock_summary }} <span class="small muted" style="font-weight:500">· {{ "%.2f"|format(g.kg_bars) }} kg</span></div>
 				<div class="small muted">
 					{{ _("Cut") }} <b>{{ "{:,.0f}".format(g.cut_mm) }}</b>
 					· {{ _("Kerf") }} <b>{{ "{:,.0f}".format(g.kerf_mm) }}</b>
+					{% if g.trim_mm %}· {{ _("Trim") }} <b>{{ "{:,.0f}".format(g.trim_mm) }}</b>{% endif %}
 					· {{ _("Rest") }} <b>{{ "{:,.0f}".format(g.rest_mm) }}</b>
 					{% if g.scrap_mm %}· {{ _("Scrap") }} <b>{{ "{:,.0f}".format(g.scrap_mm) }}</b>{% endif %}
 					· <span style="white-space:nowrap">{{ _("Waste") }} <b>{{ "%.1f"|format(g.net_waste_pct) }}%</b></span>
@@ -266,7 +251,7 @@
 		</tfoot>
 	</table>
 	<div class="footnote">
-		{{ _("All lengths in mm. Stock = Cut + Kerf + Rest + Scrap. Waste% excludes reusable rest (≥") }} {{ "{:,.0f}".format(cs.min_rest_mm) }} {{ _("mm); total unconsumed incl. rest =") }} {{ "{:,.0f}".format(cs.totals.wastage_mm) }} mm ({{ "%.1f"|format(cs.totals.wastage_pct) }}%).
+		{{ _("All lengths in mm. Stock = Cut + Kerf +") }}{% if cs.totals.trim_mm %} {{ _("End Trim (") }}{{ "{:,.0f}".format(cs.totals.trim_mm) }} {{ _("mm) +") }}{% endif %} {{ _("Rest + Scrap. Waste% excludes reusable rest (≥") }} {{ "{:,.0f}".format(cs.min_rest_mm) }} {{ _("mm); total unconsumed incl. rest =") }} {{ "{:,.0f}".format(cs.totals.wastage_mm) }} mm ({{ "%.1f"|format(cs.totals.wastage_pct) }}%).
 	</div>
 </div>
 
