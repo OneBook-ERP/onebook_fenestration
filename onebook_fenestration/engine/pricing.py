@@ -34,6 +34,9 @@ class CostHead:
 	base: str = ""
 	condition: str = ""
 	include_in_total: bool = True
+	visibility: str = "Do not show in Quote"
+	affect_on_total: str = "Increase"
+	user_rights: str = ""
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,9 @@ class PriceLine:
 	label: str
 	amount: float
 	include_in_total: bool = True
+	visibility: str = "Do not show in Quote"
+	affect_on_total: str = "Increase"
+	user_rights: str = ""
 
 
 @dataclass
@@ -72,15 +78,42 @@ def price(result: EngineResult, snapshot: SeriesSnapshot, pricing: PricingInput)
 	lines = []
 	seen = set()
 	issues = [Issue("warn", "no_rate", f"{name}: no rate", path="") for name in pricing.missing]
+	issues += [
+		Issue(
+			"warn",
+			"steel_rate_missing",
+			"Steel sheet: no material rate configured; sheet cost is excluded",
+			p.panel,
+			path=p.path,
+		)
+		for p in result.glass
+		if p.material == "steel"
+	]
 	warned = set()
 	for head in pricing.heads:
 		if head.key in _RESERVED or head.key in seen:
 			raise RuleError(f"{head.key}: duplicate or reserved cost head key")
 		seen.add(head.key)
 		active = not head.condition or bool(evaluate(head.condition, variables, head.key))
-		amount = round(_amount(head, variables, active), 2)
+		raw = _amount(head, variables, active)
+		affect = head.affect_on_total or "Increase"
+		if affect not in ("Increase", "Decrease"):
+			raise RuleError(f"{head.key}: unknown affect_on_total {affect!r}")
+		if head.include_in_total and affect == "Decrease":
+			raw = -abs(raw)
+		amount = round(raw, 2)
 		variables[head.key] = amount
-		lines.append(PriceLine(head.key, head.label, amount, head.include_in_total))
+		lines.append(
+			PriceLine(
+				head.key,
+				head.label,
+				amount,
+				head.include_in_total,
+				head.visibility or "Do not show in Quote",
+				affect,
+				head.user_rights or "",
+			)
+		)
 		if active and head.rate > 0 and head.calc in PERIMETER_KINDS:
 			issues += _perimeter_warnings(head, perimeters, warned)
 	unit_price = round(sum(line.amount for line in lines if line.include_in_total), 2)
@@ -93,7 +126,9 @@ def _perimeters(result: EngineResult, snapshot: SeriesSnapshot, pricing: Pricing
 	out = {}
 	for code in sorted({m.profile for m in result.members}):
 		spec = snapshot.profiles[code]
-		visible, total = pricing.profile_perimeters.get(code, (spec.visible_perimeter_mm, spec.total_perimeter_mm))
+		visible, total = pricing.profile_perimeters.get(
+			code, (spec.visible_perimeter_mm, spec.total_perimeter_mm)
+		)
 		out[code] = {"visible": visible or 0, "total": total or 0}
 	return out
 
@@ -105,17 +140,28 @@ def _perimeter_warnings(head: CostHead, perimeters: dict, warned: set) -> list[I
 		if values[kind] or (code, kind) in warned:
 			continue
 		warned.add((code, kind))
-		issues.append(Issue("warn", "no_perimeter", f"{code}: no {kind} perimeter — {head.label} under-priced"))
+		issues.append(
+			Issue("warn", "no_perimeter", f"{code}: no {kind} perimeter — {head.label} under-priced")
+		)
 	return issues
 
 
-def _variables(result: EngineResult, snapshot: SeriesSnapshot, pricing: PricingInput, perimeters: dict) -> dict:
+def _variables(
+	result: EngineResult, snapshot: SeriesSnapshot, pricing: PricingInput, perimeters: dict
+) -> dict:
 	profile_cost = sum(
-		m.length / 1000 * snapshot.profiles[m.profile].kg_per_m * pricing.profile_rates.get(m.profile, 0) for m in result.members
+		m.length / 1000 * snapshot.profiles[m.profile].kg_per_m * pricing.profile_rates.get(m.profile, 0)
+		for m in result.members
 	)
 	hardware_cost = sum(b.qty * pricing.item_rates.get(b.item, 0) for b in result.bom if b.group != "Gasket")
-	gasket_cost = sum((b.length or 0) / 1000 * pricing.item_rates.get(b.item, 0) for b in result.bom if b.group == "Gasket")
-	glass_cost = sum(g.width * g.height / 1e6 * pricing.glass_rates.get(g.glass, 0) for g in result.glass)
+	gasket_cost = sum(
+		(b.length or 0) / 1000 * pricing.item_rates.get(b.item, 0) for b in result.bom if b.group == "Gasket"
+	)
+	glass_cost = sum(
+		g.width * g.height / 1e6 * pricing.glass_rates.get(g.glass, 0)
+		for g in result.glass
+		if g.material != "steel"
+	)
 	return {
 		"profile_cost": profile_cost,
 		"hardware_cost": hardware_cost,
@@ -157,9 +203,12 @@ def _amount(head: CostHead, variables: dict, active: bool) -> float:
 
 def _base(head: CostHead, variables: dict) -> float:
 	total = 0.0
+	seen_bases: set[str] = set()
 	for key in (k.strip() for k in head.base.split(",") if k.strip()):
+		if key in seen_bases:
+			continue
+		seen_bases.add(key)
 		if key not in variables or key in _RESERVED:
 			raise RuleError(f"{head.key}: base '{key}' is not an earlier cost head")
 		total += variables[key]
 	return total
-

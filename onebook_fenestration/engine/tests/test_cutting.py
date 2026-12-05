@@ -93,3 +93,32 @@ class TestCutting(unittest.TestCase):
 		w = wastage(r, 1.5)
 		self.assertEqual((w["bar_count"], w["pieces"], w["bars"]), (0, 0, {}))
 		self.assertEqual((w["waste_pct_incl_rest"], w["waste_pct_excl_rest"], w["kg_bars"]), (0.0, 0.0, 0.0))
+
+	def test_bar_trim_reduces_usable_length_by_20mm(self):
+		r = optimize(_pieces((4860, "exact")), [4880, 5800], kerf=0.0, min_rest=500.0, bar_trim_mm=20.0)
+		self.assertEqual([b.bar_length for b in r.bars], [4880])
+		self.assertEqual(r.bars[0].trim_mm, 20.0)
+		self.assertEqual(r.bars[0].remainder_mm, 0.0)
+
+		# 4861 cannot fit on 4880 once 20mm is trimmed (4860 usable)
+		r2 = optimize(
+			_pieces((4861, "needs_longer")), [4880, 5800], kerf=0.0, min_rest=500.0, bar_trim_mm=20.0
+		)
+		self.assertEqual([b.bar_length for b in r2.bars], [5800])
+		w = wastage(r2, 1.0)
+		self.assertEqual(w["trim_mm"], 20.0)
+		self.assertEqual(w["cut_mm"] + w["kerf_mm"] + w["trim_mm"] + w["rest_mm"], w["bar_mm"])
+
+	def test_multi_bar_length_minimizes_waste(self):
+		pieces = _pieces((3400, "a"), (2200, "b"), (1400, "c"), (1400, "d"))
+		r = optimize(pieces, [4880, 5800], kerf=10.0, min_rest=500.0)
+		self.assertEqual(sorted(b.bar_length for b in r.bars), [4880, 4880])
+
+	def test_variable_cnc_kerf_4_to_10mm(self):
+		pieces = _pieces((1200, "a"), (1200, "b"), (1200, "c"), (1200, "d"))
+		r_4 = optimize(pieces, [4840], kerf=4.0, bar_trim_mm=20.0)
+		self.assertEqual(len(r_4.bars), 1)
+		self.assertEqual(r_4.bars[0].remainder_mm, 4.0)
+
+		r_10 = optimize(pieces, [4840], kerf=10.0, bar_trim_mm=20.0)
+		self.assertEqual(len(r_10.bars), 2)

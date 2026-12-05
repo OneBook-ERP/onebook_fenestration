@@ -6,8 +6,10 @@
  "field_order": [
   "project",
   "design_ref",
+  "design_order",
   "design_name",
   "qty",
+  "floor",
   "location",
   "superseded_by",
   "series_version",
@@ -46,6 +48,12 @@
    "in_list_view": 1
   },
   {
+   "fieldname": "design_order",
+   "fieldtype": "Int",
+   "label": "Design Order",
+   "default": "0"
+  },
+  {
    "fieldname": "design_name",
    "fieldtype": "Data",
    "label": "Design Name"
@@ -56,6 +64,11 @@
    "label": "Qty",
    "default": "1",
    "reqd": 1
+  },
+  {
+   "fieldname": "floor",
+   "fieldtype": "Data",
+   "label": "Floor"
   },
   {
    "fieldname": "location",
@@ -205,7 +218,46 @@
    "role": "Sales User",
    "read": 1,
    "write": 1,
-   "create": 1
+   "create": 1,
+   "print": 1,
+   "report": 1
+  },
+  {
+   "role": "Fenestration Engineer",
+   "read": 1,
+   "write": 1,
+   "create": 1,
+   "delete": 1,
+   "print": 1,
+   "report": 1,
+   "export": 1,
+   "share": 1
+  },
+  {
+   "role": "Manufacturing User",
+   "read": 1,
+   "print": 1,
+   "report": 1,
+   "export": 1
+  },
+  {
+   "role": "Fenestration Dealer",
+   "read": 1,
+   "write": 1,
+   "create": 1,
+   "delete": 1,
+   "print": 1,
+   "report": 1,
+   "share": 1
+  },
+  {
+   "role": "Fenestration Fabrication Partner",
+   "read": 1,
+   "write": 1,
+   "create": 1,
+   "delete": 1,
+   "print": 1,
+   "report": 1
   }
  ],
  "track_changes": 1,

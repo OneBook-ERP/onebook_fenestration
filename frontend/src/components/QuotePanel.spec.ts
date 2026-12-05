@@ -1,25 +1,24 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { Combobox, toast } from 'frappe-ui'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { makeQuotation, quoteStatus, repriceProject, setProjectField } from '@/api'
+import { getDealProjectPrefill, getQuotationDetails, makeQuotation, quoteStatus, repriceProject, setProjectField } from '@/api'
 import QuotePanel from './QuotePanel.vue'
 
 vi.mock('frappe-ui', async (orig) => ({
 	...(await orig<object>()),
-	useList: (await import('@/test-utils')).fakeUseList({
-		Customer: [{ name: 'CUST-1', customer_name: 'Acme Corp' }, { name: 'CUST-2', customer_name: 'Beta Ltd' }],
-	}),
 	toast: { success: vi.fn(), error: vi.fn() },
 }))
 vi.mock('@/api', async (orig) => ({
 	...(await orig<object>()),
+	getDealProjectPrefill: vi.fn(),
+	getQuotationDetails: vi.fn(),
 	makeQuotation: vi.fn(),
 	quoteStatus: vi.fn(),
 	repriceProject: vi.fn(),
 	setProjectField: vi.fn(),
 }))
 
-const base = { name: 'FP-1', customer: 'CUST-1', transport_charges: 0, quotation: null as string | null }
+const base = { name: 'FP-1', crm_deal: 'CRM-DEAL-1', customer: 'CUST-1', transport_charges: 0, quotation: null as string | null }
 
 async function setup(info = base) {
 	const w = mount(QuotePanel, { props: { project: 'FP-1', info } })
@@ -30,22 +29,54 @@ const btn = (w: ReturnType<typeof mount>, label: string) => w.findAll('button, a
 
 beforeEach(() => {
 	vi.clearAllMocks()
+	vi.mocked(getDealProjectPrefill).mockResolvedValue({
+		crm_deal: 'CRM-DEAL-1',
+		deal_label: 'Horizon Estates LLP',
+		project_title: 'Horizon Estates LLP',
+		organization: 'Horizon Estates LLP',
+		lead_name: 'Rohan',
+		status: 'Won',
+		site_address: '',
+		fen_partner_type: 'Dealer',
+		customer: 'CUST-1',
+	})
+	vi.mocked(getQuotationDetails).mockResolvedValue(null)
 	vi.mocked(quoteStatus).mockResolvedValue({ quotation: null })
 	vi.mocked(setProjectField).mockResolvedValue({})
 })
 
 describe('QuotePanel', () => {
-	it('saves the selected customer through set_value', async () => {
+	it('removes Customer selection and displays a non-editable Deal field with organization then lead_name fallback', async () => {
 		const w = await setup()
-		const cb = w.findAllComponents(Combobox).find((c) => c.props('label') === 'Customer')!
-		expect(cb.props('options')).toEqual([
-			{ label: 'Acme Corp', value: 'CUST-1' },
-			{ label: 'Beta Ltd', value: 'CUST-2' },
-		])
-		cb.vm.$emit('update:modelValue', 'CUST-2')
+		// No Customer dropdown/Combobox remains in Commercial Settings
+		expect(w.findAllComponents(Combobox)).toHaveLength(0)
+		const dealEl = w.get('[data-testid="commercial-settings-deal"]')
+		expect(dealEl.attributes('aria-readonly')).toBe('true')
+		expect(dealEl.text()).toBe('Horizon Estates LLP')
+
+		// When Deal has no organization, falls back to lead_name
+		vi.mocked(getDealProjectPrefill).mockResolvedValueOnce({
+			crm_deal: 'CRM-DEAL-2',
+			deal_label: 'Miss Meera',
+			project_title: 'Miss Meera',
+			organization: '',
+			lead_name: 'Miss Meera',
+			status: 'Qualification',
+			site_address: '',
+			fen_partner_type: 'Own Client',
+			customer: '',
+		})
+		await w.setProps({ info: { ...base, crm_deal: 'CRM-DEAL-2', customer: null } })
 		await flushPromises()
-		expect(setProjectField).toHaveBeenCalledWith('FP-1', 'customer', 'CUST-2')
-		expect(w.emitted('changed')).toBeTruthy()
+		expect(w.get('[data-testid="commercial-settings-deal"]').text()).toBe('Miss Meera')
+
+		// Legacy project with no crm_deal falls back cleanly
+		await w.setProps({ info: { ...base, crm_deal: null, customer: 'Legacy Buyer' } })
+		await flushPromises()
+		expect(w.get('[data-testid="commercial-settings-deal"]').text()).toBe('Legacy Buyer')
+		await w.setProps({ info: { ...base, crm_deal: null, customer: null } })
+		await flushPromises()
+		expect(w.get('[data-testid="commercial-settings-deal"]').text()).toBe('No deal linked')
 	})
 
 	it('saves transport charges on blur', async () => {
@@ -79,6 +110,7 @@ describe('QuotePanel', () => {
 		await btn(w, 'Create quotation').trigger('click')
 		await flushPromises()
 		expect(toast.error).toHaveBeenCalledWith('W01 has errors')
+		expect(w.get('[data-testid="quote-error"]').text()).toContain('W01 has errors')
 		expect(toast.success).not.toHaveBeenCalled()
 	})
 
@@ -169,11 +201,120 @@ describe('QuotePanel', () => {
 		expect(quoteStatus).toHaveBeenCalledTimes(1)
 	})
 
-	it('clears the customer with an empty value', async () => {
+	it('ignores stale in-flight deal lookup responses and prefers quoteStatus deal_display_name', async () => {
+		let resolveSlow!: (v: Awaited<ReturnType<typeof getDealProjectPrefill>>) => void
+		vi.mocked(getDealProjectPrefill).mockImplementationOnce(
+			() => new Promise((r) => { resolveSlow = r })
+		)
 		const w = await setup()
-		w.findAllComponents(Combobox).find((c) => c.props('label') === 'Customer')!.vm.$emit('update:modelValue', null)
+		vi.mocked(getDealProjectPrefill).mockResolvedValueOnce({
+			crm_deal: 'CRM-DEAL-NEW',
+			deal_label: 'Lead Only Name',
+			project_title: 'Lead Only Name',
+			organization: '',
+			lead_name: 'Lead Only Name',
+			status: 'Qualification',
+			site_address: '',
+			fen_partner_type: 'Own Client',
+			customer: '',
+		})
+		await w.setProps({ info: { ...base, crm_deal: 'CRM-DEAL-NEW', customer: null } })
 		await flushPromises()
-		expect(setProjectField).toHaveBeenCalledWith('FP-1', 'customer', '')
+		expect(w.get('[data-testid="commercial-settings-deal"]').text()).toBe('Lead Only Name')
+		// Old request finishes late -> must not clobber the newer deal
+		resolveSlow({
+			crm_deal: 'CRM-DEAL-1',
+			deal_label: 'Stale Org',
+			project_title: 'Stale Org',
+			organization: 'Stale Org',
+			lead_name: 'Stale Lead',
+			status: 'Won',
+			site_address: '',
+			fen_partner_type: 'Dealer',
+			customer: 'CUST-1',
+		})
+		await flushPromises()
+		expect(w.get('[data-testid="commercial-settings-deal"]').text()).toBe('Lead Only Name')
+	})
+
+	it('prefers quoteStatus deal_organization, then deal_lead_name, then deal_display_name over prefill', async () => {
+		vi.mocked(quoteStatus).mockResolvedValue({
+			quotation: null,
+			crm_deal: 'CRM-DEAL-1',
+			deal_organization: 'Status Org Name',
+			deal_lead_name: 'Status Lead Name',
+			deal_display_name: 'Status Display Name',
+		})
+		const w = await setup()
+		expect(w.get('[data-testid="commercial-settings-deal"]').text()).toBe('Status Org Name')
+
+		vi.mocked(quoteStatus).mockResolvedValue({
+			quotation: 'QTN-1',
+			docstatus: 0,
+			grand_total: 100,
+			crm_deal: 'CRM-DEAL-1',
+			deal_organization: '',
+			deal_lead_name: 'Status Lead Name',
+			deal_display_name: 'Status Display Name',
+		})
+		await w.setProps({ info: { ...base, quotation: 'QTN-1' } })
+		await flushPromises()
+		expect(w.get('[data-testid="commercial-settings-deal"]').text()).toBe('Status Lead Name')
+
+		vi.mocked(quoteStatus).mockResolvedValue({
+			quotation: 'QTN-2',
+			docstatus: 0,
+			grand_total: 200,
+			crm_deal: 'CRM-DEAL-1',
+			deal_organization: '',
+			deal_lead_name: '',
+			deal_display_name: 'Fallback Deal Label',
+		})
+		await w.setProps({ info: { ...base, quotation: 'QTN-2' } })
+		await flushPromises()
+		expect(w.get('[data-testid="commercial-settings-deal"]').text()).toBe('Fallback Deal Label')
+	})
+
+	it('resets detailsLoading when a newer refreshStatus has no quotation', async () => {
+		let resolveDetails!: (v: Awaited<ReturnType<typeof getQuotationDetails>>) => void
+		vi.mocked(quoteStatus)
+			.mockResolvedValueOnce({ quotation: 'QTN-1', docstatus: 0, grand_total: 100 })
+			.mockResolvedValueOnce({ quotation: null })
+		vi.mocked(getQuotationDetails).mockImplementationOnce(
+			() => new Promise((r) => { resolveDetails = r })
+		)
+		const w = await setup({ ...base, quotation: 'QTN-1' })
+		// Trigger newer refresh with quotation: null while slow details fetch is still pending
+		await w.setProps({ info: { ...base, quotation: null } })
+		await flushPromises()
+		expect(w.text()).not.toContain('Loading quotation details')
+		resolveDetails({
+			name: 'QTN-1',
+			fen_project: 'PROJ-1',
+			quotation_to: 'CRM Deal',
+			party_name: 'CRM-DEAL-1',
+			customer_name: 'Stale',
+			address_display: '',
+			contact_display: '',
+			contact_mobile: '',
+			contact_email: '',
+			transaction_date: '2026-12-04',
+			valid_till: '2026-12-14',
+			docstatus: 0,
+			status: 'Draft',
+			currency: 'INR',
+			net_total: 100,
+			total_taxes_and_charges: 0,
+			grand_total: 100,
+			rounding_adjustment: 0,
+			rounded_total: 100,
+			in_words: '',
+			tc_name: '',
+			terms: '',
+			items: [],
+		})
+		await flushPromises()
+		expect(w.text()).not.toContain('Loading quotation details')
 	})
 
 	it('shows the rounded total when present, else the grand total', async () => {
@@ -208,5 +349,154 @@ describe('QuotePanel', () => {
 		})
 		const w = await setup({ ...base, quotation: 'QTN-1' })
 		expect(w.find('[data-testid="quote-stale"]').exists()).toBe(false)
+	})
+
+	it('prompts for a new quotation revision when a submitted quotation is stale', async () => {
+		vi.mocked(quoteStatus).mockResolvedValue({
+			quotation: 'QTN-1',
+			docstatus: 1,
+			grand_total: 100,
+			is_stale: true,
+			stale: { changed: ['W02'], added: [], removed: [], transport_changed: false },
+		})
+		const w = await setup({ ...base, quotation: 'QTN-1' })
+		const alert = w.get('[data-testid="quote-stale"]')
+		expect(alert.text()).toContain('Submitted')
+		expect(alert.text()).toContain('New quotation revision')
+		expect(btn(w, 'New quotation revision')).toBeTruthy()
+	})
+
+	it('renders read-only quotation details and an Edit in ERPNext link when details load', async () => {
+		vi.mocked(quoteStatus).mockResolvedValue({
+			quotation: 'QTN-1',
+			docstatus: 0,
+			grand_total: 15985,
+			is_stale: false,
+			stale: { changed: [], added: [], removed: [], transport_changed: false },
+		})
+		vi.mocked(getQuotationDetails).mockResolvedValue({
+			name: 'QTN-1',
+			fen_project: 'FP-2026-00001',
+			status: 'Draft',
+			docstatus: 0,
+			customer_name: 'Go builder',
+			transaction_date: '2026-11-18',
+			valid_till: '2026-12-18',
+			currency: 'INR',
+			net_total: 15485.38,
+			total_taxes_and_charges: 499.62,
+			grand_total: 15985.26,
+			rounding_adjustment: -0.26,
+			rounded_total: 15985,
+			in_words: 'Fifteen Thousand Nine Hundred Eighty Five',
+			tc_name: 'Standard',
+			address_display: 'Salem, TN',
+			contact_display: 'Ravi',
+			contact_mobile: '9999999999',
+			contact_email: 'ravi@example.com',
+			terms: '50% advance with PO<br>Balance on delivery &amp; check',
+			items: [
+				{
+					idx: 4,
+					item_code: 'W01',
+					item_name: 'Fixed 1200x1200',
+					description: 'CS400-v1 &amp; Mill Finish<br>6mm Glass',
+					fen_window_design: 'WD-1',
+					qty: 1,
+					uom: 'Nos',
+					rate: 7230.11,
+					amount: 7230.11,
+				},
+			],
+			taxes: [
+				{
+					idx: 1,
+					charge_type: 'On Net Total',
+					account_head: 'IGST',
+					description: 'IGST @ 18%',
+					rate: 18,
+					tax_amount: 499.62,
+					total: 15985,
+				},
+				{
+					idx: 2,
+					charge_type: 'On Net Total',
+					account_head: 'SGST',
+					description: 'Output Tax SGST @ 9.0',
+					rate: 9,
+					tax_amount: 250,
+					total: 16235,
+				},
+				{
+					idx: 3,
+					charge_type: 'On Item Quantity',
+					account_head: 'Cess',
+					description: 'Fixed Fee',
+					rate: 10,
+					tax_amount: 20,
+					total: 16255,
+				},
+			],
+		})
+		const w = await setup({ ...base, quotation: 'QTN-1' })
+		const card = w.get('[data-testid="quotation-details-card"]')
+		expect(card.text()).toContain('Go builder')
+		expect(card.text()).toContain('Fixed 1200x1200')
+		expect(card.text()).toContain('Grand Total')
+		expect(card.text()).toContain('Rounding Adjustment')
+		expect(card.text()).toContain('Rounded Total')
+		// Sequential numbering starts at 1 regardless of sparse Frappe idx
+		expect(card.find('tbody tr td').text()).toBe('1')
+		expect(card.text()).toContain('CS400-v1 & Mill Finish')
+		expect(card.text()).toContain('Balance on delivery & check')
+		// No duplicated percentage for %, @ 9.0, or On Item Quantity rows
+		expect(card.text()).not.toContain('(18%)')
+		expect(card.text()).not.toContain('(9%)')
+		expect(card.text()).not.toContain('(10%)')
+		const editLink = card.find('a[href="/app/quotation/QTN-1"]')
+		expect(editLink.exists()).toBe(true)
+		expect(editLink.text()).toContain('Edit in ERPNext')
+	})
+
+	it('renders empty items state, respects non-INR currency, and shows design order changed alert', async () => {
+		vi.mocked(quoteStatus).mockResolvedValue({
+			quotation: 'QTN-USD',
+			docstatus: 0,
+			grand_total: 500,
+			is_stale: true,
+			stale: { changed: [], added: [], removed: [], transport_changed: false, order_changed: true },
+		})
+		vi.mocked(getQuotationDetails).mockResolvedValue({
+			name: 'QTN-USD',
+			fen_project: 'FP-2026-00001',
+			quotation_to: 'CRM Deal',
+			status: 'Draft',
+			docstatus: 0,
+			customer_name: 'Export Client',
+			address_display: '',
+			contact_display: '',
+			contact_mobile: '',
+			contact_email: '',
+			transaction_date: '2026-11-18',
+			valid_till: '2026-12-18',
+			currency: 'USD',
+			net_total: 500,
+			total_taxes_and_charges: 0,
+			grand_total: 500,
+			rounding_adjustment: 0,
+			rounded_total: 500,
+			in_words: '',
+			tc_name: '',
+			terms: '',
+			items: [],
+			taxes: [],
+		})
+		const w = await setup({ ...base, quotation: 'QTN-USD' })
+		expect(w.get('[data-testid="quote-stale"]').text()).toContain('Design order changed')
+		const card = w.get('[data-testid="quotation-details-card"]')
+		expect(card.text()).toContain('Deal & Billing')
+		expect(card.text()).toContain('No items on this quotation.')
+		expect(card.text()).toContain('$500.00')
+		expect(card.text()).not.toContain('Rounding Adjustment')
 	})
 })

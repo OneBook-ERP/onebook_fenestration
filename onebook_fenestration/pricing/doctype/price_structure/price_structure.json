@@ -1,4 +1,5 @@
 {
+ "allow_rename": 1,
  "autoname": "field:structure_name",
  "fields": [
   {

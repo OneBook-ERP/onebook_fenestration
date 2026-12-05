@@ -29,6 +29,13 @@
    "non_negative": 1
   },
   {
+   "fieldname": "bar_trim_mm",
+   "fieldtype": "Float",
+   "label": "Bar End Trim (mm)",
+   "description": "Total length trimmed from both ends of each stock bar (defaults from Fenestration Settings).",
+   "non_negative": 1
+  },
+  {
    "fieldname": "min_rest_mm",
    "fieldtype": "Float",
    "label": "Minimum Rest (mm)",
@@ -86,6 +93,7 @@
  "field_order": [
   "company",
   "kerf_mm",
+  "bar_trim_mm",
   "min_rest_mm",
   "orders_section",
   "orders",

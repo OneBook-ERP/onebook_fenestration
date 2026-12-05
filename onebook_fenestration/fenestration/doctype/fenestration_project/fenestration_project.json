@@ -6,10 +6,28 @@
  "field_order": [
   "naming_series",
   "project_title",
+  "crm_deal",
   "customer",
+  "fen_partner_type",
   "opportunity",
   "site_address",
+  "fen_skip_deal_address",
   "default_series_version",
+  "defaults_section",
+  "default_finish",
+  "default_glass_supplier",
+  "column_break_defaults",
+  "default_glass_thickness",
+  "default_glass",
+  "sharing_section",
+  "fen_shared_with_hilux",
+  "fen_manufacturing_status",
+  "fen_design_locked",
+  "fen_is_dealer_private",
+  "column_break_sharing",
+  "fen_shared_on",
+  "fen_shared_by",
+  "fen_share_notes",
   "quote_section",
   "company",
   "transport_charges",
@@ -34,10 +52,29 @@
    "in_list_view": 1
   },
   {
+   "fieldname": "crm_deal",
+   "fieldtype": "Link",
+   "label": "CRM Deal",
+   "options": "CRM Deal",
+   "in_list_view": 1,
+   "in_standard_filter": 1
+  },
+  {
    "fieldname": "customer",
    "fieldtype": "Link",
    "label": "Customer",
    "options": "Customer"
+  },
+  {
+   "fieldname": "fen_partner_type",
+   "fieldtype": "Select",
+   "label": "Partner Type",
+   "options": "Dealer\nFabrication Partner\nOwn Client",
+   "default": "Dealer",
+   "fetch_from": "customer.fen_partner_type",
+   "fetch_if_empty": 1,
+   "in_list_view": 1,
+   "in_standard_filter": 1
   },
   {
    "fieldname": "opportunity",
@@ -51,10 +88,110 @@
    "label": "Site Address"
   },
   {
+   "fieldname": "fen_skip_deal_address",
+   "fieldtype": "Check",
+   "label": "Skip Deal Address Prefill",
+   "default": "0",
+   "hidden": 1
+  },
+  {
    "fieldname": "default_series_version",
    "fieldtype": "Link",
    "label": "Default Series Version",
    "options": "Series Version"
+  },
+  {
+   "fieldname": "defaults_section",
+   "fieldtype": "Section Break",
+   "label": "Project Defaults"
+  },
+  {
+   "fieldname": "default_finish",
+   "fieldtype": "Link",
+   "label": "Project Default Surface Finish",
+   "options": "Profile Finish"
+  },
+  {
+   "fieldname": "default_glass_supplier",
+   "fieldtype": "Link",
+   "label": "Project Glass Supplier",
+   "options": "Supplier"
+  },
+  {
+   "fieldname": "column_break_defaults",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "default_glass_thickness",
+   "fieldtype": "Float",
+   "label": "Default Glass Thickness (mm)",
+   "non_negative": 1
+  },
+  {
+   "fieldname": "default_glass",
+   "fieldtype": "Link",
+   "label": "Default Glass",
+   "options": "Fenestration Glass"
+  },
+  {
+   "fieldname": "sharing_section",
+   "fieldtype": "Section Break",
+   "label": "Hilux Sharing & Manufacturing"
+  },
+  {
+   "fieldname": "fen_shared_with_hilux",
+   "fieldtype": "Check",
+   "label": "Shared with Hilux",
+   "default": "0",
+   "read_only": 1,
+   "in_list_view": 1,
+   "in_standard_filter": 1
+  },
+  {
+   "fieldname": "fen_manufacturing_status",
+   "fieldtype": "Select",
+   "label": "Manufacturing Status",
+   "options": "Private Draft\nShared with Hilux\nAccepted for Manufacturing\nMaterials Procured\nIn Fabrication\nDispatched to Dealer",
+   "default": "Private Draft",
+   "in_list_view": 1,
+   "in_standard_filter": 1
+  },
+  {
+   "fieldname": "fen_design_locked",
+   "fieldtype": "Check",
+   "label": "Designs Locked for Manufacturing",
+   "default": "0",
+   "read_only": 1
+  },
+  {
+   "fieldname": "fen_is_dealer_private",
+   "fieldtype": "Check",
+   "label": "Dealer Private Draft",
+   "default": "0",
+   "hidden": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_sharing",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "fen_shared_on",
+   "fieldtype": "Datetime",
+   "label": "Shared On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "fen_shared_by",
+   "fieldtype": "Link",
+   "label": "Shared By",
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "fieldname": "fen_share_notes",
+   "fieldtype": "Small Text",
+   "label": "Handover Notes for Hilux"
   },
   {
    "fieldname": "quote_section",
@@ -117,7 +254,44 @@
    "role": "Sales User",
    "read": 1,
    "write": 1,
-   "create": 1
+   "create": 1,
+   "print": 1,
+   "report": 1,
+   "share": 1
+  },
+  {
+   "role": "Fenestration Engineer",
+   "read": 1,
+   "write": 1,
+   "create": 1,
+   "print": 1,
+   "report": 1,
+   "export": 1,
+   "share": 1
+  },
+  {
+   "role": "Manufacturing User",
+   "read": 1,
+   "print": 1,
+   "report": 1,
+   "export": 1
+  },
+  {
+   "role": "Fenestration Dealer",
+   "read": 1,
+   "write": 1,
+   "create": 1,
+   "print": 1,
+   "report": 1,
+   "share": 1
+  },
+  {
+   "role": "Fenestration Fabrication Partner",
+   "read": 1,
+   "write": 1,
+   "create": 1,
+   "print": 1,
+   "report": 1
   }
  ],
  "track_changes": 1,

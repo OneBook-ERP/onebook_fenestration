@@ -4,7 +4,14 @@ import frappe
 from frappe import _
 from frappe.utils import flt, getdate
 
-from onebook_fenestration.engine import EngineResult, PriceBreakdown, PricingInput, SeriesSnapshot, compute, price
+from onebook_fenestration.engine import (
+	EngineResult,
+	PriceBreakdown,
+	PricingInput,
+	SeriesSnapshot,
+	compute,
+	price,
+)
 from onebook_fenestration.pricing.doctype.price_structure.price_structure import to_cost_heads
 from onebook_fenestration.series_studio.snapshot import get_snapshot
 
@@ -27,6 +34,7 @@ def build_pricing_input(
 	finish: str,
 	price_structure: str,
 	price_list: str | None = None,
+	heads: tuple | None = None,
 ) -> PricingInput:
 	price_list = price_list or frappe.db.get_single_value("Fenestration Settings", "cost_price_list")
 	profile_items, glass_items, missing = _linked_items(result)
@@ -42,7 +50,7 @@ def build_pricing_input(
 		prices = {}
 		missing = [NO_PRICE_LIST]
 	return PricingInput(
-		heads=to_cost_heads(price_structure),
+		heads=heads if heads is not None else to_cost_heads(price_structure),
 		profile_rates={code: prices.get(item, 0) for code, item in profile_items.items()},
 		item_rates={code: prices.get(code, 0) for code in bom_codes},
 		glass_rates={code: prices.get(item, 0) for code, item in glass_items.items()},
@@ -69,7 +77,7 @@ def price_design(
 def _linked_items(result: EngineResult) -> tuple[dict, dict, list]:
 	"""Items behind the profiles and glasses the design uses; unlinked ones are reported missing."""
 	profile_codes = {m.profile for m in result.members}
-	glass_codes = {g.glass for g in result.glass}
+	glass_codes = {g.glass for g in result.glass if g.material != "steel"}
 	profile_items = _item_map("Fenestration Profile", "profile_code", profile_codes)
 	glass_items = _item_map("Fenestration Glass", "glass_code", glass_codes)
 	missing = [f"{code} (no item)" for code in sorted(profile_codes - profile_items.keys())]
